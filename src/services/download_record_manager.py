@@ -25,8 +25,10 @@ from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
 
 import requests
-from PyQt5.QtCore import QObject, pyqtSignal, QTimer
+from PyQt5.QtCore import QObject, pyqtSignal, QTimer, Qt
 import vlc
+
+from src.utils.vlc_helpers import safe_release_player, safe_release_instance
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +105,12 @@ class DownloadRecordManager(QObject):
     download_paused = pyqtSignal(str)                 # (id)
     download_resumed = pyqtSignal(str)                # (id)
     download_queued = pyqtSignal(str, str, int)       # (id, channel_name, queue_position)
+    download_started = pyqtSignal(str, str)           # (id, channel_name) - worker started (incl. dequeued)
+    download_cancelled = pyqtSignal(str)              # (id) - active, paused or queued download cancelled
+
+    # Internal: marshals libVLC recording callbacks (VLC threads) onto the Qt
+    # main thread, where QTimers and VLC teardown are safe.
+    _recording_failed = pyqtSignal(str, str)          # (id, error_message)
 
     # Constants
     MEDIA_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.mov', '.flv', '.wmv', '.m4v', '.mpg', '.mpeg', '.ts'}
@@ -112,6 +120,7 @@ class DownloadRecordManager(QObject):
     COMPLETED_ITEMS_CAP = 50
     RECORDING_HEALTH_CHECK_INTERVAL_MS = 10000  # 10 seconds
     RECORDING_ELAPSED_INTERVAL_MS = 1000  # 1 second
+    PAUSE_POLL_INTERVAL_S = 0.25  # worker poll interval while paused / backing off
 
     def __init__(self, downloads_dir: str = "downloads"):
         super().__init__()
@@ -129,6 +138,8 @@ class DownloadRecordManager(QObject):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.timeout.connect(self._emit_recording_elapsed)
         self._elapsed_timer.start(self.RECORDING_ELAPSED_INTERVAL_MS)
+
+        self._recording_failed.connect(self._fail_recording, Qt.QueuedConnection)
 
         # Create downloads directory
         os.makedirs(self.downloads_dir, exist_ok=True)
@@ -224,9 +235,37 @@ class DownloadRecordManager(QObject):
 
     # ========================== Download operations ==========================
 
+    def _occupied_slots(self) -> int:
+        """
+        Number of downloads holding a worker slot. Must be called under lock.
+
+        PAUSED counts as occupying a slot: a paused download keeps its worker
+        thread and resumes in place, so excluding it would let the concurrent
+        limit be exceeded on resume.
+        """
+        return sum(
+            1 for d in self._downloads.values()
+            if d.state in (DownloadState.ACTIVE, DownloadState.PAUSED)
+        )
+
+    def _start_worker(self, info: DownloadInfo) -> None:
+        """Mark a download ACTIVE and start its worker. Must be called under lock."""
+        info.state = DownloadState.ACTIVE
+        download_thread = threading.Thread(
+            target=self._download_worker,
+            args=(info,),
+            daemon=True
+        )
+        info.thread = download_thread
+        self._downloads[info.download_id] = info
+        download_thread.start()
+
     def start_download(self, download_id: str, channel_name: str, url: str) -> bool:
         """
         Start downloading a media file. Queues if at concurrent limit.
+
+        Emits ``download_started`` when a worker starts (now or later, when
+        dequeued) or ``download_queued`` when it has to wait for a slot.
 
         Args:
             download_id: Unique identifier for this download
@@ -258,190 +297,239 @@ class DownloadRecordManager(QObject):
         )
 
         with self._lock:
-            active_count = sum(
-                1 for d in self._downloads.values()
-                if d.state == DownloadState.ACTIVE
-            )
+            # A stale cancel request for a reused id must not kill the new run.
+            self._cancelled_downloads.discard(download_id)
 
-            if active_count >= self.MAX_CONCURRENT_DOWNLOADS:
-                # Queue it
+            if self._occupied_slots() >= self.MAX_CONCURRENT_DOWNLOADS:
                 info.state = DownloadState.QUEUED
                 self._download_queue.append(info)
                 position = len(self._download_queue)
-                logger.info(f"Download {download_id} queued (position {position})")
-                self.download_queued.emit(download_id, channel_name, position)
-                return True
+                queued = True
+            else:
+                self._start_worker(info)
+                queued = False
 
-            # Start immediately
-            info.state = DownloadState.ACTIVE
-            download_thread = threading.Thread(
-                target=self._download_worker,
-                args=(info,),
-                daemon=True
-            )
-            info.thread = download_thread
-            self._downloads[download_id] = info
-
-        download_thread.start()
-        logger.info(f"Started download {download_id}: {channel_name} -> {filepath}")
+        if queued:
+            logger.info(f"Download {download_id} queued (position {position})")
+            self.download_queued.emit(download_id, channel_name, position)
+        else:
+            logger.info(f"Started download {download_id}: {channel_name} -> {filepath}")
+            self.download_started.emit(download_id, channel_name)
         return True
+
+    # ---------- worker-side helpers (run on the download thread) ----------
+
+    def _is_cancel_requested(self, download_id: str) -> bool:
+        with self._lock:
+            return download_id in self._cancelled_downloads
+
+    def _wait_while_paused(self, info: DownloadInfo) -> bool:
+        """
+        Block while the download is PAUSED.
+
+        Returns True if a cancel was requested (checked while paused too, so
+        cancelling a paused download no longer hangs the worker forever).
+        """
+        while True:
+            with self._lock:
+                if info.download_id in self._cancelled_downloads:
+                    return True
+                if info.state != DownloadState.PAUSED:
+                    return False
+            time.sleep(self.PAUSE_POLL_INTERVAL_S)
+
+    def _sleep_unless_cancelled(self, download_id: str, seconds: float) -> bool:
+        """Sleep for a retry backoff; returns True early if cancelled."""
+        deadline = time.monotonic() + seconds
+        while True:
+            if self._is_cancel_requested(download_id):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self.PAUSE_POLL_INTERVAL_S, remaining))
+
+    def _download_attempt(self, info: DownloadInfo, attempt: int) -> str:
+        """
+        Perform one download attempt.
+
+        Returns "completed" or "cancelled"; raises on network/IO errors. The
+        file is always closed before returning, so the caller can delete a
+        partial file (os.remove on an open file fails on Windows).
+        """
+        download_id = info.download_id
+        headers = {}
+        resume_offset = 0
+
+        # Support HTTP Range resume on retry
+        if attempt > 0 and info.bytes_downloaded > 0 and os.path.exists(info.filepath):
+            resume_offset = info.bytes_downloaded
+            headers['Range'] = f'bytes={resume_offset}-'
+            logger.info(f"Resuming download from byte {resume_offset}")
+
+        response = requests.get(info.url, stream=True, timeout=30, headers=headers)
+        try:
+            # If server doesn't support Range, restart from scratch
+            if resume_offset > 0 and response.status_code == 200:
+                resume_offset = 0
+
+            response.raise_for_status()
+
+            content_length = response.headers.get('content-length')
+            if content_length:
+                if response.status_code == 206:
+                    # Partial content - total is offset + remaining
+                    info.total_bytes = resume_offset + int(content_length)
+                else:
+                    info.total_bytes = int(content_length)
+
+            chunk_size = 65536  # 64KB
+            file_mode = 'ab' if resume_offset > 0 and response.status_code == 206 else 'wb'
+            if file_mode == 'wb':
+                info.bytes_downloaded = 0
+
+            info._last_speed_time = time.monotonic()
+            info._last_speed_bytes = info.bytes_downloaded
+
+            with open(info.filepath, file_mode) as f:
+                for chunk in response.iter_content(chunk_size):
+                    # Blocks while paused; True means a cancel was requested.
+                    if self._wait_while_paused(info):
+                        return "cancelled"
+
+                    if chunk:
+                        f.write(chunk)
+                        info.bytes_downloaded += len(chunk)
+
+                        # Speed/ETA calculation (every ~1s worth of data)
+                        now = time.monotonic()
+                        elapsed = now - info._last_speed_time
+                        if elapsed >= 1.0:
+                            bytes_delta = info.bytes_downloaded - info._last_speed_bytes
+                            info.speed_bps = bytes_delta / elapsed
+                            if info.speed_bps > 0 and info.total_bytes > 0:
+                                remaining = info.total_bytes - info.bytes_downloaded
+                                info.eta_seconds = remaining / info.speed_bps
+                            else:
+                                info.eta_seconds = 0.0
+                            info._last_speed_time = now
+                            info._last_speed_bytes = info.bytes_downloaded
+
+                            speed_mbps = info.speed_bps / (1024 * 1024)
+                            self.download_speed.emit(download_id, speed_mbps, info.eta_seconds)
+
+                        self.download_progress.emit(download_id, info.bytes_downloaded, info.total_bytes)
+            return "completed"
+        finally:
+            response.close()
 
     def _download_worker(self, info: DownloadInfo):
         """
         Worker thread for downloading a file with retry and speed tracking.
 
+        Every exit path ends in exactly one terminal state (COMPLETED, FAILED
+        or CANCELLED), is finalized (removed from the active set, recorded in
+        history, queue advanced) and THEN announced with exactly one signal:
+        download_complete, download_error or download_cancelled.
+
         Args:
             info: DownloadInfo for this download
         """
         download_id = info.download_id
+        last_error = ""
 
         for attempt in range(self.MAX_RETRY_ATTEMPTS):
             if attempt > 0:
                 delay = self.RETRY_DELAYS[min(attempt - 1, len(self.RETRY_DELAYS) - 1)]
                 logger.info(f"Download {download_id} retry {attempt + 1}/{self.MAX_RETRY_ATTEMPTS} after {delay}s")
-                time.sleep(delay)
+                if self._sleep_unless_cancelled(download_id, delay):
+                    self._finish_cancelled(info)
+                    return
                 with self._lock:
                     info.retry_count = attempt
 
             try:
-                headers = {}
-                resume_offset = 0
+                outcome = self._download_attempt(info, attempt)
+            except Exception as e:
+                last_error = str(e)
+                logger.error(f"Download error (attempt {attempt + 1}): {last_error}")
+                info.error_message = last_error
+                if self._is_cancel_requested(download_id):
+                    self._finish_cancelled(info)
+                    return
+                continue
 
-                # Support HTTP Range resume on retry
-                if attempt > 0 and info.bytes_downloaded > 0 and os.path.exists(info.filepath):
-                    resume_offset = info.bytes_downloaded
-                    headers['Range'] = f'bytes={resume_offset}-'
-                    logger.info(f"Resuming download from byte {resume_offset}")
-
-                response = requests.get(info.url, stream=True, timeout=30, headers=headers)
-
-                # If server doesn't support Range, restart from scratch
-                if attempt > 0 and resume_offset > 0 and response.status_code == 200:
-                    resume_offset = 0
-                    info.bytes_downloaded = 0
-
-                response.raise_for_status()
-
-                content_length = response.headers.get('content-length')
-                if content_length:
-                    if response.status_code == 206:
-                        # Partial content - total is offset + remaining
-                        info.total_bytes = resume_offset + int(content_length)
-                    else:
-                        info.total_bytes = int(content_length)
-
-                chunk_size = 65536  # 64KB
-                file_mode = 'ab' if resume_offset > 0 and response.status_code == 206 else 'wb'
-                if file_mode == 'wb':
-                    info.bytes_downloaded = 0
-
-                info._last_speed_time = time.monotonic()
-                info._last_speed_bytes = info.bytes_downloaded
-
-                with open(info.filepath, file_mode) as f:
-                    for chunk in response.iter_content(chunk_size):
-                        # Check cancelled
-                        with self._lock:
-                            if download_id in self._cancelled_downloads:
-                                self._cancelled_downloads.discard(download_id)
-                                info.state = DownloadState.CANCELLED
-                                logger.info(f"Download {download_id} cancelled")
-                                self._cleanup_partial_file(info.filepath)
-                                self._finalize_download(info)
-                                return
-
-                        # Check paused - wait loop
-                        while True:
-                            with self._lock:
-                                if info.state != DownloadState.PAUSED:
-                                    break
-                            time.sleep(0.5)
-
-                        if chunk:
-                            f.write(chunk)
-                            info.bytes_downloaded += len(chunk)
-
-                            # Speed/ETA calculation (every ~1s worth of data)
-                            now = time.monotonic()
-                            elapsed = now - info._last_speed_time
-                            if elapsed >= 1.0:
-                                bytes_delta = info.bytes_downloaded - info._last_speed_bytes
-                                info.speed_bps = bytes_delta / elapsed
-                                if info.speed_bps > 0 and info.total_bytes > 0:
-                                    remaining = info.total_bytes - info.bytes_downloaded
-                                    info.eta_seconds = remaining / info.speed_bps
-                                else:
-                                    info.eta_seconds = 0.0
-                                info._last_speed_time = now
-                                info._last_speed_bytes = info.bytes_downloaded
-
-                                speed_mbps = info.speed_bps / (1024 * 1024)
-                                self.download_speed.emit(download_id, speed_mbps, info.eta_seconds)
-
-                            self.download_progress.emit(download_id, info.bytes_downloaded, info.total_bytes)
-
-                # Download complete
-                info.state = DownloadState.COMPLETED
-                info.completed_at = datetime.now()
-                logger.info(f"Download complete: {info.filepath}")
-                self.download_complete.emit(download_id, info.filepath)
-                self._finalize_download(info)
+            if outcome == "cancelled":
+                self._finish_cancelled(info)
                 return
 
-            except Exception as e:
-                error_msg = f"Download error (attempt {attempt + 1}): {str(e)}"
-                logger.error(error_msg)
-                info.error_message = str(e)
+            # Download complete
+            with self._lock:
+                info.state = DownloadState.COMPLETED
+                info.completed_at = datetime.now()
+            logger.info(f"Download complete: {info.filepath}")
+            self._finalize_download(info)
+            self.download_complete.emit(download_id, info.filepath)
+            return
 
-                if attempt == self.MAX_RETRY_ATTEMPTS - 1:
-                    # Final attempt failed
-                    info.state = DownloadState.FAILED
-                    info.completed_at = datetime.now()
-                    self.download_error.emit(download_id, f"Download failed after {self.MAX_RETRY_ATTEMPTS} attempts: {str(e)}")
-                    self._cleanup_partial_file(info.filepath)
-                    self._finalize_download(info)
-                    return
+        # Every attempt failed
+        with self._lock:
+            info.state = DownloadState.FAILED
+            info.completed_at = datetime.now()
+        self._cleanup_partial_file(info.filepath)
+        self._finalize_download(info)
+        self.download_error.emit(
+            download_id,
+            f"Download failed after {self.MAX_RETRY_ATTEMPTS} attempts: {last_error}"
+        )
+
+    def _finish_cancelled(self, info: DownloadInfo):
+        """Terminal CANCELLED transition for a download that had a worker."""
+        with self._lock:
+            info.state = DownloadState.CANCELLED
+            info.completed_at = datetime.now()
+        logger.info(f"Download {info.download_id} cancelled")
+        self._cleanup_partial_file(info.filepath)
+        self._finalize_download(info)
+        self.download_cancelled.emit(info.download_id)
+
+    def _record_completed_download(self, info: DownloadInfo):
+        """Add a finished download to history. Must be called under lock."""
+        self._add_completed_item(
+            item_id=info.download_id,
+            channel_name=info.channel_name,
+            filepath=info.filepath,
+            url=info.url,
+            item_type="download",
+            state=info.state.value,
+            bytes_total=info.total_bytes,
+            error_message=info.error_message,
+            started_at=info.started_at,
+            completed_at=info.completed_at or datetime.now(),
+        )
 
     def _finalize_download(self, info: DownloadInfo):
         """Remove download from active set, add to completed, process queue."""
         with self._lock:
             self._downloads.pop(info.download_id, None)
-            self._add_completed_item(
-                item_id=info.download_id,
-                channel_name=info.channel_name,
-                filepath=info.filepath,
-                item_type="download",
-                state=info.state.value,
-                bytes_total=info.total_bytes,
-                error_message=info.error_message,
-                started_at=info.started_at,
-                completed_at=info.completed_at or datetime.now(),
-            )
+            self._cancelled_downloads.discard(info.download_id)
+            self._record_completed_download(info)
         self._process_download_queue()
 
     def _process_download_queue(self):
         """Start queued downloads if slots are available."""
+        started = []
         with self._lock:
-            while self._download_queue:
-                active_count = sum(
-                    1 for d in self._downloads.values()
-                    if d.state == DownloadState.ACTIVE
-                )
-                if active_count >= self.MAX_CONCURRENT_DOWNLOADS:
-                    break
-
+            while self._download_queue and self._occupied_slots() < self.MAX_CONCURRENT_DOWNLOADS:
                 info = self._download_queue.popleft()
-                info.state = DownloadState.ACTIVE
                 info.started_at = datetime.now()
-                download_thread = threading.Thread(
-                    target=self._download_worker,
-                    args=(info,),
-                    daemon=True
-                )
-                info.thread = download_thread
-                self._downloads[info.download_id] = info
-                download_thread.start()
+                self._start_worker(info)
+                started.append(info)
                 logger.info(f"Dequeued and started download: {info.download_id}")
+
+        # Announce outside the lock so the UI can promote its queued row.
+        for info in started:
+            self.download_started.emit(info.download_id, info.channel_name)
 
     def _cleanup_partial_file(self, filepath: str):
         """Safely remove a partial download file."""
@@ -497,32 +585,52 @@ class DownloadRecordManager(QObject):
 
     def cancel_download(self, download_id: str) -> bool:
         """
-        Cancel an active or queued download.
+        Cancel an active, paused or queued download.
+
+        A queued download is cancelled immediately (``download_cancelled`` is
+        emitted here). An active/paused one is flagged; its worker notices,
+        removes the partial file and emits ``download_cancelled``.
 
         Args:
             download_id: Unique identifier for the download
 
         Returns:
-            True if download was cancelled
+            True if the download was cancelled or a cancel was requested
         """
+        queued_info = None
         with self._lock:
-            # Check if it's in the queue
-            for i, queued in enumerate(self._download_queue):
+            for queued in self._download_queue:
                 if queued.download_id == download_id:
-                    self._download_queue.remove(queued)
-                    logger.info(f"Removed queued download: {download_id}")
-                    return True
+                    queued_info = queued
+                    break
 
-            # Check active downloads
-            if download_id not in self._downloads:
+            if queued_info is not None:
+                self._download_queue.remove(queued_info)
+                queued_info.state = DownloadState.CANCELLED
+                queued_info.completed_at = datetime.now()
+                self._record_completed_download(queued_info)
+            elif download_id not in self._downloads:
                 logger.warning(f"Download {download_id} not found")
                 return False
-            self._cancelled_downloads.add(download_id)
+            else:
+                self._cancelled_downloads.add(download_id)
 
-        logger.info(f"Cancelling download {download_id}")
+        if queued_info is not None:
+            logger.info(f"Removed queued download: {download_id}")
+            self.download_cancelled.emit(download_id)
+        else:
+            logger.info(f"Cancelling download {download_id}")
         return True
 
     # ========================== Recording operations ==========================
+    #
+    # Lifecycle: RECORDING -> (stop_recording) -> completed
+    #                      -> (VLC error / end / unhealthy) -> failed
+    # Both exits go through _teardown_recording, which releases VLC, records
+    # history and then emits exactly ONE signal: recording_stopped (completed)
+    # or recording_error (failed). A recording is "active" iff it is in
+    # self._recordings; it is removed the moment it starts tearing down, so
+    # duplicate VLC events / health checks for it are ignored.
 
     def start_recording(self, recording_id: str, channel_name: str, url: str) -> bool:
         """
@@ -534,7 +642,8 @@ class DownloadRecordManager(QObject):
             url: Stream URL to record
 
         Returns:
-            True if recording started successfully
+            True if recording started successfully. On False nothing was
+            started and no signal is emitted; the caller reports the failure.
         """
         with self._lock:
             if recording_id in self._recordings:
@@ -544,6 +653,8 @@ class DownloadRecordManager(QObject):
         filename = self.generate_filename(channel_name, url, is_recording=True)
         filepath = os.path.join(self.downloads_dir, filename)
 
+        vlc_instance = None
+        player = None
         try:
             vlc_instance = vlc.Instance('--sout-file-overwrite')
             player = vlc_instance.media_player_new()
@@ -552,7 +663,6 @@ class DownloadRecordManager(QObject):
             sout_options = f":sout=#duplicate{{dst=file{{dst='{filepath}'}}}}"
             media = vlc_instance.media_new(url, sout_options)
             player.set_media(media)
-            player.play()
 
             info = RecordingInfo(
                 recording_id=recording_id,
@@ -564,74 +674,133 @@ class DownloadRecordManager(QObject):
                 start_time=datetime.now(),
             )
 
-            # Set up VLC event callbacks for health monitoring
+            # VLC fires these on its own threads: only emit the internal
+            # signal, which is delivered (queued) to _fail_recording on the
+            # Qt main thread where QTimers and VLC teardown are safe.
             event_manager = player.event_manager()
             event_manager.event_attach(
                 vlc.EventType.MediaPlayerEncounteredError,
-                lambda event, rid=recording_id: self._on_vlc_recording_error(rid)
+                lambda event, rid=recording_id: self._recording_failed.emit(
+                    rid, "VLC encountered an error during recording")
             )
             event_manager.event_attach(
                 vlc.EventType.MediaPlayerEndReached,
-                lambda event, rid=recording_id: self._on_vlc_recording_ended(rid)
+                lambda event, rid=recording_id: self._recording_failed.emit(
+                    rid, "Stream ended unexpectedly")
             )
 
             # Set up periodic health check timer
             health_timer = QTimer()
             health_timer.timeout.connect(lambda rid=recording_id: self._check_recording_health(rid))
-            health_timer.start(self.RECORDING_HEALTH_CHECK_INTERVAL_MS)
             info.health_check_timer = health_timer
 
             with self._lock:
                 self._recordings[recording_id] = info
+
+            player.play()
+            health_timer.start(self.RECORDING_HEALTH_CHECK_INTERVAL_MS)
 
             logger.info(f"Started recording {recording_id}: {channel_name} -> {filepath}")
             self.recording_started.emit(recording_id)
             return True
 
         except Exception as e:
-            error_msg = f"Recording error: {str(e)}"
-            logger.error(error_msg)
-            # Emit both signals for backward compat
-            self.recording_error.emit(recording_id, error_msg)
-            self.download_error.emit(recording_id, error_msg)
+            logger.error(f"Recording error for {recording_id}: {e}")
+            with self._lock:
+                self._recordings.pop(recording_id, None)
+            safe_release_player(player)
+            safe_release_instance(vlc_instance)
             return False
 
-    def _on_vlc_recording_error(self, recording_id: str):
-        """Handle VLC error event for a recording."""
-        logger.error(f"VLC error for recording {recording_id}")
-        with self._lock:
-            info = self._recordings.get(recording_id)
-            if info:
-                info.error_message = "VLC encountered an error during recording"
-        self.recording_error.emit(recording_id, "VLC encountered an error during recording")
-        self.download_error.emit(recording_id, "VLC encountered an error during recording")
-
-    def _on_vlc_recording_ended(self, recording_id: str):
-        """Handle VLC end-reached event for a recording."""
-        logger.warning(f"VLC stream ended for recording {recording_id}")
-        with self._lock:
-            info = self._recordings.get(recording_id)
-            if info:
-                info.error_message = "Stream ended unexpectedly"
-        self.recording_error.emit(recording_id, "Stream ended unexpectedly")
-        self.download_error.emit(recording_id, "Stream ended unexpectedly")
-
     def _check_recording_health(self, recording_id: str):
-        """Periodic health check for an active recording."""
+        """Periodic health check for an active recording (main thread)."""
         with self._lock:
             info = self._recordings.get(recording_id)
-            if not info or not info.player:
-                return
+        if not info or not info.player:
+            return
 
         try:
             state = info.player.get_state()
-            if state in (vlc.State.Error, vlc.State.Stopped, vlc.State.Ended):
-                error_msg = f"Recording unhealthy: VLC state is {state}"
-                logger.error(f"{error_msg} for {recording_id}")
-                self.recording_error.emit(recording_id, error_msg)
-                self.download_error.emit(recording_id, error_msg)
         except Exception as e:
             logger.warning(f"Health check error for {recording_id}: {e}")
+            return
+
+        if state in (vlc.State.Error, vlc.State.Stopped, vlc.State.Ended):
+            self._fail_recording(recording_id, f"Recording stopped unexpectedly (VLC state: {state})")
+
+    def _fail_recording(self, recording_id: str, error_message: str):
+        """
+        Terminal FAILED transition for a recording (main thread only).
+
+        Idempotent: the first failure tears the recording down; later VLC
+        events or health checks for the same id find nothing and are ignored.
+        """
+        with self._lock:
+            info = self._recordings.pop(recording_id, None)
+        if not info:
+            return
+
+        logger.error(f"Recording {recording_id} failed: {error_message}")
+        info.error_message = error_message
+        self._teardown_recording(
+            info, state="failed", blocking=False,
+            notify=lambda: self.recording_error.emit(recording_id, error_message),
+        )
+
+    def _teardown_recording(self, info: RecordingInfo, state: str, blocking: bool, notify):
+        """
+        Stop and release a recording that has already been removed from
+        self._recordings, record it in history, then call ``notify``.
+        """
+        recording_id = info.recording_id
+
+        if info.health_check_timer:
+            info.health_check_timer.stop()
+            info.health_check_timer = None
+
+        player, vlc_instance = info.player, info.instance
+        info.player = None
+        info.instance = None
+
+        # Windows-safe stop: pause first, then clear media (never stop() on Windows)
+        try:
+            if player:
+                if sys.platform == "win32":
+                    player.set_pause(1)
+                    player.set_media(None)
+                else:
+                    player.stop()
+        except Exception as e:
+            logger.error(f"Error stopping recording {recording_id}: {e}")
+
+        def finalize_recording():
+            try:
+                safe_release_player(player)
+                safe_release_instance(vlc_instance)
+                ended_at = datetime.now()
+                with self._lock:
+                    self._add_completed_item(
+                        item_id=recording_id,
+                        channel_name=info.channel_name,
+                        filepath=info.filepath,
+                        url=info.url,
+                        item_type="recording",
+                        state=state,
+                        error_message=info.error_message,
+                        started_at=info.start_time,
+                        completed_at=ended_at,
+                        duration_seconds=int((ended_at - info.start_time).total_seconds()) if info.start_time else 0,
+                    )
+                logger.info(f"Recording {recording_id} finalized ({state}): {info.filepath}")
+            except Exception as e:
+                logger.error(f"Error finalizing recording {recording_id}: {e}")
+            notify()
+
+        if blocking:
+            time.sleep(0.5)
+            finalize_recording()
+        else:
+            QTimer.singleShot(500, finalize_recording)
 
     def _emit_recording_elapsed(self):
         """Emit elapsed time for all active recordings."""
@@ -645,74 +814,29 @@ class DownloadRecordManager(QObject):
 
     def stop_recording(self, recording_id: str, blocking: bool = False) -> bool:
         """
-        Stop an active recording.
+        Stop an active recording. ``recording_stopped`` is emitted once the
+        file has been finalized (after ~500 ms, or before returning when
+        ``blocking`` is True).
 
         Args:
             recording_id: Unique identifier for the recording
             blocking: If True, waits synchronously for finalization
 
         Returns:
-            True if recording was stopped successfully
+            True if the recording was active and is being stopped
         """
         with self._lock:
             info = self._recordings.pop(recording_id, None)
-            if not info:
-                logger.warning(f"Recording {recording_id} is not active")
-                return False
-
-        # Stop health check timer first
-        if info.health_check_timer:
-            info.health_check_timer.stop()
-            info.health_check_timer = None
-
-        try:
-            player = info.player
-            vlc_instance = info.instance
-            filepath = info.filepath
-
-            # Windows-safe stop: pause first, then clear media
-            if sys.platform == "win32":
-                player.set_pause(1)
-                player.set_media(None)
-            else:
-                player.stop()
-
-            def finalize_recording():
-                try:
-                    if sys.platform == "win32":
-                        player.set_hwnd(None)
-                    player.release()
-                    if vlc_instance:
-                        vlc_instance.release()
-                    logger.info(f"Stopped recording {recording_id}: {filepath}")
-                    self.recording_stopped.emit(recording_id, filepath)
-
-                    # Add to completed
-                    with self._lock:
-                        self._add_completed_item(
-                            item_id=recording_id,
-                            channel_name=info.channel_name,
-                            filepath=filepath,
-                            item_type="recording",
-                            state="completed",
-                            started_at=info.start_time,
-                            completed_at=datetime.now(),
-                            duration_seconds=int((datetime.now() - info.start_time).total_seconds()) if info.start_time else 0,
-                        )
-                except Exception as e:
-                    logger.error(f"Error finalizing recording {recording_id}: {e}")
-
-            if blocking:
-                time.sleep(0.5)
-                finalize_recording()
-            else:
-                QTimer.singleShot(500, finalize_recording)
-
-            return True
-
-        except Exception as e:
-            logger.error(f"Error stopping recording {recording_id}: {e}")
+        if not info:
+            logger.warning(f"Recording {recording_id} is not active")
             return False
+
+        filepath = info.filepath
+        self._teardown_recording(
+            info, state="completed", blocking=blocking,
+            notify=lambda: self.recording_stopped.emit(recording_id, filepath),
+        )
+        return True
 
     # ========================== Query methods ==========================
 
@@ -798,6 +922,28 @@ class DownloadRecordManager(QObject):
         """Get completed/failed/cancelled items history."""
         with self._lock:
             return list(self._completed_items)
+
+    def get_completed_item(self, item_id: str) -> Optional[dict]:
+        """Get the history entry for a finished download/recording, if any."""
+        with self._lock:
+            for item in self._completed_items:
+                if item.get('item_id') == item_id:
+                    return dict(item)
+            return None
+
+    def get_recording_id_for_channel(self, channel_name: str) -> Optional[str]:
+        """Get the id of the active recording for a channel, if any."""
+        with self._lock:
+            for rid, info in self._recordings.items():
+                if info.channel_name == channel_name:
+                    return rid
+            return None
+
+    def get_recording_channel_name(self, recording_id: str) -> Optional[str]:
+        """Get the channel name of an active recording, if any."""
+        with self._lock:
+            info = self._recordings.get(recording_id)
+            return info.channel_name if info else None
 
     def get_active_download_count(self) -> int:
         """Get count of active (non-queued) downloads."""

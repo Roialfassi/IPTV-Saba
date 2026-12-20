@@ -6,7 +6,7 @@ from src.model.group_model import Group
 from src.model.channel_model import Channel
 import requests
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Union, Pattern, Callable, Any
+from typing import List, Dict, Optional, Union, Pattern, Callable, Any, Tuple
 import re
 from urllib.parse import urlparse
 import os
@@ -138,9 +138,18 @@ class DataLoader:
             default_group_name: Name for channels without a specified group
             cache_dir: Optional directory for HTTP 304 caching (ETag/Last-Modified)
         """
+        # Working set: the parse methods (re)build these while a load is in
+        # flight, possibly on a background thread.
         self._groups: Dict[str, Group] = {}
         self._channels: List[Channel] = []
         self._channel_index: Dict[str, Channel] = {}  # Fast lookup by lowercase name
+        # Published snapshot: what readers (UI thread, Profile rebinding) see.
+        # Replaced as ONE tuple only after a load fully succeeds, so readers
+        # never observe a half-parsed playlist and a failed reload keeps the
+        # previous data. See _commit() / _rollback().
+        self._published: Tuple[Dict[str, Group], List[Channel], Dict[str, Channel]] = (
+            self._groups, self._channels, self._channel_index
+        )
         self.default_group_name = default_group_name
         
         # String interning cache for memory optimization
@@ -173,13 +182,23 @@ class DataLoader:
     
     @property
     def groups(self) -> Dict[str, Group]:
-        """Get all channel groups as a dictionary keyed by group name."""
-        return self._groups
+        """Get all channel groups (published snapshot) keyed by group name."""
+        return self._published[0]
 
     @property
     def channels(self) -> List[Channel]:
-        """Get all channels across all groups."""
-        return self._channels
+        """Get all channels across all groups (published snapshot)."""
+        return self._published[1]
+
+    # ==================== Publish / Rollback ====================
+
+    def _commit(self) -> None:
+        """Publish the working set atomically (single tuple assignment)."""
+        self._published = (self._groups, self._channels, self._channel_index)
+
+    def _rollback(self) -> None:
+        """Discard a partial/failed working set; restore the published data."""
+        self._groups, self._channels, self._channel_index = self._published
 
     # ==================== String Interning ====================
     
@@ -607,7 +626,8 @@ class DataLoader:
             True if parsing was successful, False otherwise
         """
         self._progress_callback = progress_callback
-        
+        committed = False
+
         try:
             self._report_progress(0, 0, "Starting load...")
             
@@ -624,10 +644,12 @@ class DataLoader:
                     return False
                 result = self._parse(content)
             
-            # Create special aggregate groups after any successful load
+            # Create special aggregate groups, then publish the complete set
             if result:
                 self._create_special_groups()
-            
+                self._commit()
+                committed = True
+
             return result
             
         except self.ParseError as e:
@@ -643,6 +665,9 @@ class DataLoader:
             logger.error(f"Unexpected error loading source: {type(e).__name__}: {e}")
             return False
         finally:
+            if not committed:
+                # Keep serving the previous playlist instead of a partial one.
+                self._rollback()
             self._progress_callback = None
 
     def _get_content(self, source: str) -> Optional[str]:
@@ -908,7 +933,7 @@ class DataLoader:
                 self._report_progress(0, 0, "Content unchanged, loading from cache...")
                 cache_path = self._get_cache_file_path(url)
                 if os.path.isfile(cache_path):
-                    if self.load_from_json(cache_path):
+                    if self._load_json_working(cache_path):
                         self._report_progress(
                             100, 100,
                             f"Loaded from cache: {len(self._channels)} channels in {len(self._groups)} groups"
@@ -1111,7 +1136,7 @@ class DataLoader:
         Returns:
             Group object or None if not found
         """
-        return self._groups.get(name)
+        return self._published[0].get(name)
 
     def get_channel_by_name(self, channel_name: str) -> Optional[Channel]:
         """
@@ -1124,7 +1149,7 @@ class DataLoader:
         Returns:
             Channel object or None if not found
         """
-        return self._channel_index.get(channel_name.lower())
+        return self._published[2].get(channel_name.lower())
 
     def find_groups(self, pattern: Union[str, Pattern]) -> List[Group]:
         """
@@ -1139,7 +1164,7 @@ class DataLoader:
         if isinstance(pattern, str):
             pattern = re.compile(pattern, re.IGNORECASE)
 
-        return [group for group in self._groups.values()
+        return [group for group in self._published[0].values()
                 if pattern.search(group.name)]
 
     def search_channels(self, pattern: Union[str, Pattern],
@@ -1162,7 +1187,7 @@ class DataLoader:
 
         results = []
 
-        for channel in self._channels:
+        for channel in self._published[1]:
             for field in search_fields:
                 if hasattr(channel, field):
                     value = getattr(channel, field)
@@ -1182,7 +1207,7 @@ class DataLoader:
         Returns:
             List of matching Channel objects
         """
-        return [ch for ch in self._channels if ch.channel_type == stream_type.value]
+        return [ch for ch in self._published[1] if ch.channel_type == stream_type.value]
 
     # ==================== Utility Methods ====================
     
@@ -1273,7 +1298,9 @@ class DataLoader:
 
     def load_from_json(self, file_path: str) -> bool:
         """
-        Load groups and channels from a JSON file.
+        Load groups and channels from a JSON file and publish them.
+
+        On failure the previously published data is kept.
 
         Args:
             file_path: Path to the JSON file to load
@@ -1281,6 +1308,15 @@ class DataLoader:
         Returns:
             True if loading was successful, False otherwise
         """
+        ok = self._load_json_working(file_path)
+        if ok:
+            self._commit()
+        else:
+            self._rollback()
+        return ok
+
+    def _load_json_working(self, file_path: str) -> bool:
+        """Parse a JSON cache file into the working set (does not publish)."""
         try:
             # Clear existing data
             self._groups = {}

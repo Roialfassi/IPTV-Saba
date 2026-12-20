@@ -47,19 +47,28 @@ class EasyModeScreen(QWidget):
         super().__init__()
         self.profile = profile
         self.current_channel_index = 0
+        self.volume = DEFAULT_VOLUME
         # EasyMode keeps its own VLC instance (it does NOT use
         # SharedPlayerManager), but shares the same plugin-path detection.
         self.vlc_instance = vlc.Instance(vlc_instance_args())
         self.player = self.vlc_instance.media_player_new()
         self.init_ui()
-        self.play_channel()
         self.hide_controls_timer = QTimer(self, interval=HIDE_CONTROLS_DELAY_MS)
         self.hide_controls_timer.timeout.connect(self.hide_controls)
         self.setMouseTracking(True)
-        self.volume = DEFAULT_VOLUME
         self.player.audio_set_volume(self.volume)
         self.hide_controls_timer.start(HIDE_CONTROLS_DELAY_MS)
-        self.is_fullscreen = False
+
+        # Start playback only after the constructor returns: by then the app
+        # has connected exit_easy_mode_signal and shown the window, so an
+        # empty-favorites exit actually returns to the login screen (and every
+        # attribute closeEvent relies on already exists).
+        QTimer.singleShot(0, self.play_channel)
+
+    @property
+    def is_fullscreen(self) -> bool:
+        """Derived from the real window state (cannot drift from it)."""
+        return self.isFullScreen()
 
 
     def init_ui(self) -> None:
@@ -279,6 +288,9 @@ class EasyModeScreen(QWidget):
         Loads the channel at current_channel_index and starts playback.
         If favorites list is empty, prompts the user to add channels.
         """
+        if self.player is None:
+            return  # window already closed
+
         if not self.profile.favorites:
             self.handle_empty_favorites()
             return
@@ -455,13 +467,11 @@ class EasyModeScreen(QWidget):
         """
         if not self.is_fullscreen:
             self.showFullScreen()
-            self.is_fullscreen = True
             self.fullscreen_button.setText("Exit Fullscreen")
             self.hide_controls_timer.stop()
             self.hide_controls()
         else:
             self.showNormal()
-            self.is_fullscreen = False
             self.fullscreen_button.setText("Fullscreen")
             self.show_controls()
             self.hide_controls_timer.start(HIDE_CONTROLS_DELAY_MS)

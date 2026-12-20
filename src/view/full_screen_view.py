@@ -345,7 +345,12 @@ class FullScreenView(QWidget):
         if existing_player and existing_instance:
             self.vlc_instance = existing_instance
             self.player = existing_player
-            self.is_playing = True
+            # Mirror the real player state (it may be paused or stopped);
+            # SharedPlayerManager preserves that state across the transition.
+            try:
+                self.is_playing = existing_player.is_playing() == 1
+            except Exception:
+                self.is_playing = False
             self.using_shared_player = True
             logger.info("Reusing existing VLC player instance")
         else:
@@ -367,12 +372,13 @@ class FullScreenView(QWidget):
 
         # Wire overlay button/combo signals
         self._wire_controls()
+        self._init_volume_controls()
 
         # Start playback or update UI
         if not (existing_player and existing_instance):
             self.play_channel()
         else:
-            self.play_pause_button.setText("Pause")
+            self._update_play_pause_text()
 
         # Connect SharedPlayerManager signals
         self._connect_track_signals()
@@ -434,6 +440,21 @@ class FullScreenView(QWidget):
         self.video_frame = QFrame()
         self.video_frame.setStyleSheet("background-color: black;")
         layout.addWidget(self.video_frame, 1)
+
+    def _init_volume_controls(self):
+        """Show the actual current volume instead of the overlay default."""
+        if get_shared_player and self.using_shared_player:
+            volume = get_shared_player().volume
+        else:
+            volume = DEFAULT_VOLUME
+            self.player.audio_set_volume(volume)
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(volume)
+        self.volume_slider.blockSignals(False)
+        self.volume_percent_label.setText(f"{volume}%")
+
+    def _update_play_pause_text(self):
+        self.play_pause_button.setText("Pause" if self.is_playing else "Play")
 
     def _wire_controls(self):
         """Connect overlay widget signals to FullScreenView methods."""
@@ -644,13 +665,10 @@ class FullScreenView(QWidget):
         elif event.key() == Qt.Key_Space:
             self.toggle_play_pause()
         elif event.key() == Qt.Key_Up:
-            vol = min(self.player.audio_get_volume() + 10, 100)
-            self.volume_slider.setValue(vol)
-            self.set_volume(vol)
+            # valueChanged -> set_volume
+            self.volume_slider.setValue(min(self.volume_slider.value() + 10, 100))
         elif event.key() == Qt.Key_Down:
-            vol = max(self.player.audio_get_volume() - 10, 0)
-            self.volume_slider.setValue(vol)
-            self.set_volume(vol)
+            self.volume_slider.setValue(max(self.volume_slider.value() - 10, 0))
         event.accept()
 
     def closeEvent(self, event):
@@ -732,20 +750,25 @@ class FullScreenView(QWidget):
         self.player.set_media(media)
         self.player.play()
         self.is_playing = True
-        self.play_pause_button.setText("Pause")
+        self._update_play_pause_text()
 
     def toggle_play_pause(self):
-        if self.is_playing:
-            self.player.pause()
+        # Decide from VLC's real state, not a cached flag, so the button can
+        # never be one press out of sync (e.g. entering fullscreen paused).
+        if self.player.is_playing():
+            self.player.set_pause(1)
             self.is_playing = False
-            self.play_pause_button.setText("Play")
         else:
             self.player.play()
             self.is_playing = True
-            self.play_pause_button.setText("Pause")
+        self._update_play_pause_text()
 
     def set_volume(self, volume):
-        self.player.audio_set_volume(volume)
+        if get_shared_player and self.using_shared_player:
+            # Single source of truth for volume across embedded/fullscreen.
+            get_shared_player().set_volume(volume)
+        else:
+            self.player.audio_set_volume(volume)
         self.volume_percent_label.setText(f"{volume}%")
 
     def go_back(self):

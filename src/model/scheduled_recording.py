@@ -94,9 +94,17 @@ class ScheduledRecording:
         return (self.end_time - datetime.now()).total_seconds()
 
     @property
+    def is_missed(self) -> bool:
+        """Pending, but the whole window has already passed (app wasn't running)."""
+        return self.is_pending and self.time_until_end <= 0
+
+    @property
     def should_start_now(self) -> bool:
-        """Check if recording should start now."""
-        return self.is_pending and self.time_until_start <= 0
+        """
+        Check if recording should start now: the start time has been reached
+        and the window is still open (a late start records the remainder).
+        """
+        return self.is_pending and self.time_until_start <= 0 and self.time_until_end > 0
 
     @property
     def should_stop_now(self) -> bool:

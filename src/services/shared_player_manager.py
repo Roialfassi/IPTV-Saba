@@ -116,7 +116,11 @@ class SharedPlayerManager(QObject):
         
         # State machine
         self._state = PlayerViewState.IDLE
-        self._pending_state: Optional[PlayerViewState] = None
+        # Incremented whenever a transition starts or playback is reset
+        # (play_channel/stop/cleanup). Deferred transition callbacks capture
+        # the token and abort if it changed, so a stale callback can never
+        # re-attach or restart media after the user moved on.
+        self._transition_token: int = 0
         
         # View references
         self._embedded_frame: Optional[QWidget] = None
@@ -130,6 +134,7 @@ class SharedPlayerManager(QObject):
         # Playback state
         self._volume: int = 50
         self._was_playing: bool = False
+        self._was_paused: bool = False
         self._saved_position: float = 0.0
         
         # Set initial volume
@@ -219,6 +224,32 @@ class SharedPlayerManager(QObject):
         self._state = new_state
         logger.info(f"State transition: {old_state.name} -> {new_state.name}")
         self.state_changed.emit(new_state)
+
+    def _next_transition_token(self) -> int:
+        """Invalidate any pending transition callbacks and return a new token."""
+        self._transition_token += 1
+        return self._transition_token
+
+    def _is_transition_current(self, token: int) -> bool:
+        """True if a deferred transition callback is still the active one."""
+        return (
+            token == self._transition_token
+            and self._state == PlayerViewState.TRANSITIONING
+            and self._player is not None
+        )
+
+    def _should_handle_failure(self) -> bool:
+        """
+        Whether a VLC error / connection timeout counts as a failed attempt.
+
+        Ignored when nothing should be playing (IDLE), while a view transition
+        deliberately restarts the media (TRANSITIONING), or when a retry is
+        already scheduled -- a late duplicate event for the same attempt must
+        not consume a second retry slot.
+        """
+        if self._state in (PlayerViewState.IDLE, PlayerViewState.TRANSITIONING):
+            return False
+        return not self.is_retrying
     
     # ========================= VLC Event Callbacks =========================
     
@@ -298,6 +329,11 @@ class SharedPlayerManager(QObject):
         self._is_connecting = False
         self._cancel_connection_timer()
 
+        if not self._should_handle_failure():
+            logger.debug(f"Ignoring VLC error in state {self._state.name} "
+                         f"(retry pending={self.is_retrying})")
+            return
+
         channel_name = self._current_channel.name if self._current_channel else "Unknown"
 
         # Record failure in health tracker
@@ -350,8 +386,11 @@ class SharedPlayerManager(QObject):
     def _on_connection_timeout(self):
         """Called when connection times out."""
         if self._is_connecting:
-            logger.warning("Connection timeout - stream failed to connect")
             self._is_connecting = False
+            if not self._should_handle_failure():
+                logger.debug(f"Ignoring connection timeout in state {self._state.name}")
+                return
+            logger.warning("Connection timeout - stream failed to connect")
 
             channel_name = self._current_channel.name if self._current_channel else "Unknown"
 
@@ -519,7 +558,9 @@ class SharedPlayerManager(QObject):
             logger.error("No frame available for playback")
             return False
 
-        # Cancel any pending retry from previous channel
+        # Abort any in-flight view transition and pending retry from the
+        # previous channel.
+        self._next_transition_token()
         self._cancel_retry()
         self._retry_count = 0
 
@@ -580,6 +621,7 @@ class SharedPlayerManager(QObject):
         On Windows, we avoid calling stop() entirely since it can crash.
         """
         logger.info("Stopping playback")
+        self._next_transition_token()
         self._cancel_connection_timer()
         self._cancel_retry()
         self._is_connecting = False
@@ -618,7 +660,11 @@ class SharedPlayerManager(QObject):
         The player will be properly cleaned up when the app closes via aboutToQuit signal.
         """
         logger.info("Performing safe stop for cleanup")
-        
+        self._next_transition_token()
+        self._cancel_connection_timer()
+        self._cancel_retry()
+        self._is_connecting = False
+
         if not self._player:
             logger.info("No player to stop")
             self._set_state(PlayerViewState.IDLE)
@@ -673,15 +719,11 @@ class SharedPlayerManager(QObject):
             return True
         
         logger.info("=== TRANSITION TO FULLSCREEN ===")
+        token = self._next_transition_token()
         self._set_state(PlayerViewState.TRANSITIONING)
-        
-        # Save current state
-        self._was_playing = self.is_playing
-        self._saved_position = self._player.get_position() or 0.0
-        saved_url = self._current_url
-        
-        logger.info(f"Saved state: playing={self._was_playing}, pos={self._saved_position}")
-        
+
+        saved_url = self._save_playback_state()
+
         # Register the fullscreen frame
         self.register_fullscreen_frame(fullscreen_frame)
         
@@ -689,12 +731,61 @@ class SharedPlayerManager(QObject):
         self._player.stop()
         
         # Schedule the reattachment after a delay to ensure window is ready
-        QTimer.singleShot(100, lambda: self._complete_fullscreen_transition(saved_url))
-        
+        QTimer.singleShot(100, lambda: self._complete_fullscreen_transition(saved_url, token))
+
         return True
-    
-    def _complete_fullscreen_transition(self, url: str):
+
+    def _save_playback_state(self) -> Optional[str]:
+        """Snapshot playing/paused/position before a view transition."""
+        self._was_playing = self.is_playing
+        try:
+            self._was_paused = self._player.get_state() == vlc.State.Paused
+        except Exception:
+            self._was_paused = False
+        self._saved_position = self._player.get_position() or 0.0
+        logger.info(f"Saved state: playing={self._was_playing}, paused={self._was_paused}, "
+                    f"pos={self._saved_position}")
+        return self._current_url
+
+    def _restart_media_after_reattach(self, url: Optional[str], token: int):
+        """
+        Reload the media on the newly attached window and restore the
+        playing / paused state and position captured by _save_playback_state.
+
+        A paused stream is briefly played (VLC must render into the new
+        window), seeked back, then paused again, so the user returns to the
+        same paused frame instead of a black screen.
+        """
+        if not url:
+            return
+        media = self._vlc_instance.media_new(url)
+        self._player.set_media(media)
+
+        if not (self._was_playing or self._was_paused):
+            return
+
+        self._player.play()
+        position = self._saved_position
+        repause = self._was_paused
+
+        def restore():
+            # Abort if another transition / play / stop happened meanwhile.
+            if token != self._transition_token or not self._player:
+                return
+            if position > 0.01:
+                self._player.set_position(position)
+            if repause:
+                self._player.set_pause(1)
+
+        if position > 0.01 or repause:
+            QTimer.singleShot(200, restore)
+
+    def _complete_fullscreen_transition(self, url: str, token: int):
         """Complete the fullscreen transition after delay."""
+        if not self._is_transition_current(token):
+            logger.info("Stale fullscreen transition callback ignored")
+            return
+
         if not self._fullscreen_frame:
             logger.error("Fullscreen frame not available")
             self._set_state(PlayerViewState.IDLE)
@@ -708,18 +799,9 @@ class SharedPlayerManager(QObject):
             self._set_state(PlayerViewState.IDLE)
             return
         
-        # Create new media and start playback
-        if url:
-            media = self._vlc_instance.media_new(url)
-            self._player.set_media(media)
-            
-            if self._was_playing:
-                self._player.play()
-                # Restore position after a brief delay
-                if self._saved_position > 0.01:
-                    QTimer.singleShot(200, lambda: self._player.set_position(self._saved_position))
-                logger.info("Fullscreen playback started")
-        
+        # Reload media and restore the playing/paused state
+        self._restart_media_after_reattach(url, token)
+
         self._set_state(PlayerViewState.FULLSCREEN)
         logger.info("=== FULLSCREEN TRANSITION COMPLETE ===")
     
@@ -738,15 +820,11 @@ class SharedPlayerManager(QObject):
             return False
         
         logger.info("=== TRANSITION TO EMBEDDED ===")
+        token = self._next_transition_token()
         self._set_state(PlayerViewState.TRANSITIONING)
-        
-        # Save current state
-        self._was_playing = self.is_playing
-        self._saved_position = self._player.get_position() or 0.0
-        saved_url = self._current_url
-        
-        logger.info(f"Saved state: playing={self._was_playing}, pos={self._saved_position}")
-        
+
+        saved_url = self._save_playback_state()
+
         # Stop the player completely
         self._player.stop()
         
@@ -754,12 +832,16 @@ class SharedPlayerManager(QObject):
         self.unregister_fullscreen_frame()
         
         # Schedule the reattachment
-        QTimer.singleShot(100, lambda: self._complete_embedded_transition(saved_url))
-        
+        QTimer.singleShot(100, lambda: self._complete_embedded_transition(saved_url, token))
+
         return True
-    
-    def _complete_embedded_transition(self, url: str):
+
+    def _complete_embedded_transition(self, url: str, token: int):
         """Complete the embedded transition after delay."""
+        if not self._is_transition_current(token):
+            logger.info("Stale embedded transition callback ignored")
+            return
+
         if not self._embedded_frame:
             logger.error("Embedded frame not available")
             self._set_state(PlayerViewState.IDLE)
@@ -773,18 +855,9 @@ class SharedPlayerManager(QObject):
             self._set_state(PlayerViewState.IDLE)
             return
         
-        # Create new media and start playback
-        if url:
-            media = self._vlc_instance.media_new(url)
-            self._player.set_media(media)
-            
-            if self._was_playing:
-                self._player.play()
-                # Restore position after a brief delay
-                if self._saved_position > 0.01:
-                    QTimer.singleShot(200, lambda: self._player.set_position(self._saved_position))
-                logger.info("Embedded playback started")
-        
+        # Reload media and restore the playing/paused state
+        self._restart_media_after_reattach(url, token)
+
         self._set_state(PlayerViewState.EMBEDDED)
         logger.info("=== EMBEDDED TRANSITION COMPLETE ===")
     
@@ -1007,10 +1080,13 @@ class SharedPlayerManager(QObject):
         """
         if variant_index <= 0:
             # Auto quality - use original URL
+            ok = True
             if self._original_url and self._original_url != self._current_url:
                 logger.info("Switching to Auto quality (original URL)")
-                return self._switch_stream_url(self._original_url)
-            return True
+                ok = self._switch_stream_url(self._original_url)
+            if ok:
+                self._current_quality_index = 0
+            return ok
 
         if variant_index > len(self._quality_variants):
             logger.warning(f"Invalid quality index: {variant_index}")
@@ -1018,7 +1094,10 @@ class SharedPlayerManager(QObject):
 
         variant = self._quality_variants[variant_index - 1]  # -1 because 0 is Auto
         logger.info(f"Switching to quality: {variant.display_name}")
-        return self._switch_stream_url(variant.url)
+        ok = self._switch_stream_url(variant.url)
+        if ok:
+            self._current_quality_index = variant_index
+        return ok
 
     def _switch_stream_url(self, new_url: str) -> bool:
         """
@@ -1079,6 +1158,7 @@ class SharedPlayerManager(QObject):
         across every component that owns a VLC player.
         """
         logger.info("Cleaning up SharedPlayerManager...")
+        self._next_transition_token()
 
         # Cancel any pending timers first
         self._cancel_connection_timer()

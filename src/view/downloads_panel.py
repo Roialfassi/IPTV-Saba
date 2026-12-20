@@ -367,13 +367,16 @@ class CompletedItemWidget(QWidget):
 
         # Action button
         filepath = item_data.get('filepath', '')
-        if state == 'completed' and filepath and os.path.exists(filepath):
+        has_file = bool(filepath) and os.path.exists(filepath)
+        # A failed recording still leaves a (partial) file worth opening;
+        # "Retry" only makes sense for downloads (it re-downloads the URL).
+        if has_file and (state == 'completed' or item_type == 'recording'):
             open_btn = QPushButton("Open")
             open_btn.setStyleSheet(SMALL_BUTTON_STYLE)
             open_btn.setFixedWidth(48)
             open_btn.clicked.connect(lambda: self.open_folder_clicked.emit(filepath))
             layout.addWidget(open_btn)
-        elif state == 'failed':
+        elif state == 'failed' and item_type == 'download' and item_data.get('url'):
             retry_btn = QPushButton("Retry")
             retry_btn.setStyleSheet(SMALL_BUTTON_STYLE)
             retry_btn.setFixedWidth(48)

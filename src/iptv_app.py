@@ -46,6 +46,12 @@ class IPTVApp:
         self.login_screen = None
         self.choose_channel_screen = None
         self.easy_mode_screen = None
+        # Channel screens retired by logout. They are already cleaned up and
+        # disconnected, but are kept alive (hidden) until the shared VLC player
+        # is released at exit: the paused player may still render into their
+        # video window, and destroying that HWND under VLC risks a crash on
+        # Windows (see CLAUDE.md, "Windows VLC Workarounds").
+        self._retired_channel_screens = []
         # Note: controller.error_occurred is surfaced by the active screen
         # (LoginScreen / ChooseChannelScreen connect it to a dialog), so there
         # is no app-level handler here to avoid showing the same error twice.
@@ -96,14 +102,23 @@ class IPTVApp:
         except Exception as e:
             logger.error(f"Error cleaning up SharedPlayerManager: {e}")
 
+        # VLC no longer references any window: retired screens can go.
+        self._retired_channel_screens.clear()
+
         logger.info("IPTVApp: Application cleanup finished")
 
     def transition_to_login_screen(self):
         if self.choose_channel_screen:
             self.choose_channel_screen.hide()
-        self.login_screen = LoginScreen(self.controller)
-        self.login_screen.login_success.connect(self.transition_to_channel_selection_screen)
-        self.login_screen.easy_mode_success.connect(self.open_easy_mode_screen)
+        # Reuse a single LoginScreen: creating one per visit leaked the old
+        # one and stacked duplicate controller-signal connections (repeated
+        # error dialogs / profile reloads).
+        if self.login_screen is None:
+            self.login_screen = LoginScreen(self.controller)
+            self.login_screen.login_success.connect(self.transition_to_channel_selection_screen)
+            self.login_screen.easy_mode_success.connect(self.open_easy_mode_screen)
+        else:
+            self.login_screen.load_profiles()
         self.login_screen.show()
 
     def transition_to_channel_selection_screen(self):
@@ -137,7 +152,23 @@ class IPTVApp:
 
     def logout_choose_channel_screen(self):
         self.controller.config_manager.set_value("auto_login_enabled", False)
+        self._retire_channel_screen()
         self.transition_to_login_screen()
+
+    def _retire_channel_screen(self):
+        """Take the current channel screen out of service after logout."""
+        screen = self.choose_channel_screen
+        if screen is None:
+            return
+        self.choose_channel_screen = None
+        screen.hide()
+        try:
+            # Idempotent: logout() already ran it; this also guarantees the
+            # screen is disconnected from the shared player and controller.
+            screen._perform_full_cleanup(for_logout=True)
+        except Exception as e:
+            logger.error(f"Error retiring ChooseChannelScreen: {e}")
+        self._retired_channel_screens.append(screen)
 
     def handle_first_run(self):
         self.controller.config_manager.set_value("first_run", False)

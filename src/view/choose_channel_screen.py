@@ -291,8 +291,6 @@ class ChooseChannelScreen(QWidget):
         # Download/record manager
         downloads_dir = os.path.join(controller.config_dir, "downloads")
         self.download_manager = DownloadRecordManager(downloads_dir)
-        self.active_recordings = {}
-        self._active_download_id = None
         self._setup_download_signals()
 
         # Scheduled recording system
@@ -643,6 +641,8 @@ class ChooseChannelScreen(QWidget):
         dm.download_paused.connect(dp.mark_download_paused)
         dm.download_resumed.connect(dp.mark_download_resumed)
         dm.download_queued.connect(self._on_download_queued)
+        dm.download_started.connect(self._on_download_started)
+        dm.download_cancelled.connect(self._on_download_cancelled)
 
         dp.pause_download_requested.connect(dm.pause_download)
         dp.resume_download_requested.connect(dm.resume_download)
@@ -762,7 +762,7 @@ class ChooseChannelScreen(QWidget):
             self.record_download_button.setText("DL")
             self.record_download_button.setToolTip("Download this media file")
         else:
-            if self.active_channel.name in self.active_recordings:
+            if self.download_manager.get_recording_id_for_channel(self.active_channel.name):
                 self.record_download_button.setText("Stop")
                 self.record_download_button.setToolTip("Stop recording")
             else:
@@ -774,7 +774,7 @@ class ChooseChannelScreen(QWidget):
             return
         if self.download_manager.is_media_file(self.active_channel.stream_url):
             self.download_channel(self.active_channel)
-        elif self.active_channel.name in self.active_recordings:
+        elif self.download_manager.get_recording_id_for_channel(self.active_channel.name):
             self.stop_recording_channel(self.active_channel)
         else:
             self.start_recording_channel(self.active_channel)
@@ -828,7 +828,7 @@ class ChooseChannelScreen(QWidget):
     def _on_data_loaded_from_worker(self, result_value):
         try:
             loader = self.controller.data_loader
-            logger.info(f"Data loaded: {len(loader._groups)} groups, {len(loader._channels)} channels")
+            logger.info(f"Data loaded: {len(loader.groups)} groups, {len(loader.channels)} channels")
 
             # Invalidate controller caches after data reload
             self.controller._channel_names_cache.clear()
@@ -962,8 +962,7 @@ class ChooseChannelScreen(QWidget):
             self.showFullScreen()
 
     def set_volume(self, value):
-        if self.player:
-            self.player.audio_set_volume(value)
+        self.shared_player.set_volume(value)
 
     def set_position(self, position):
         if self.player:
@@ -1126,7 +1125,7 @@ class ChooseChannelScreen(QWidget):
             if self.download_manager.is_media_file(channel.stream_url):
                 menu.addAction("Download", lambda: self.download_channel(channel))
             else:
-                if channel_name in self.active_recordings:
+                if self.download_manager.get_recording_id_for_channel(channel.name):
                     menu.addAction("Stop Recording", lambda: self.stop_recording_channel(channel))
                 else:
                     menu.addAction("Start Recording", lambda: self.start_recording_channel(channel))
@@ -1199,12 +1198,11 @@ class ChooseChannelScreen(QWidget):
             f"Download '{channel.name}'?\n\nSaved to: {self.download_manager.downloads_dir}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
+            # The panel row is added by the download_started / download_queued
+            # signals, so manual starts, queue promotions and retries behave
+            # the same way.
             success = self.download_manager.start_download(download_id, channel.name, channel.stream_url)
-            if success:
-                self._active_download_id = download_id
-                if self.download_manager.get_queue_position(download_id) == 0:
-                    self.downloads_panel.add_active_download(download_id, channel.name)
-            else:
+            if not success:
                 QMessageBox.warning(self, 'Download Failed', f"Could not start download for '{channel.name}'")
 
     def start_recording_channel(self, channel):
@@ -1216,22 +1214,20 @@ class ChooseChannelScreen(QWidget):
         if reply == QMessageBox.Yes:
             success = self.download_manager.start_recording(recording_id, channel.name, channel.stream_url)
             if success:
-                self.active_recordings[channel.name] = recording_id
                 self._update_record_download_button()
             else:
                 QMessageBox.warning(self, 'Recording Failed', f"Could not start recording for '{channel.name}'")
 
     def stop_recording_channel(self, channel):
-        if channel.name not in self.active_recordings:
+        recording_id = self.download_manager.get_recording_id_for_channel(channel.name)
+        if not recording_id:
             return
-        recording_id = self.active_recordings[channel.name]
         reply = QMessageBox.question(
             self, 'Stop Recording', f"Stop recording '{channel.name}'?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
-            if self.download_manager.stop_recording(recording_id):
-                del self.active_recordings[channel.name]
-                self._update_record_download_button()
+            self.download_manager.stop_recording(recording_id)
+            self._update_record_download_button()
 
     # ============================================================
     #  Download / Record signal handlers
@@ -1240,58 +1236,77 @@ class ChooseChannelScreen(QWidget):
     def on_download_progress(self, download_id, bytes_downloaded, total_bytes):
         self.downloads_panel.update_download_progress(download_id, bytes_downloaded, total_bytes)
 
+    def _show_finished_item(self, item_id, fallback):
+        """Add a history row, preferring the manager's record (real channel
+        name, url for Retry, size/duration) over the local fallback."""
+        item = self.download_manager.get_completed_item(item_id)
+        if item is None:
+            item = dict(fallback, item_id=item_id, completed_at=datetime.now())
+        self.downloads_panel.add_completed_item(item)
+
+    def _remove_download_rows(self, download_id):
+        self.downloads_panel.remove_download(download_id)
+        self.downloads_panel.remove_queued_download(download_id)
+
+    def _on_download_started(self, download_id, channel_name):
+        # May arrive (queued, from a worker thread) after a very short
+        # download already finished: only show a row if it is still running.
+        self.downloads_panel.remove_queued_download(download_id)
+        if self.download_manager.is_download_active(download_id):
+            self.downloads_panel.add_active_download(download_id, channel_name)
+
     def on_download_complete(self, download_id, filepath):
         logger.info(f"Download complete: {filepath}")
-        self._active_download_id = None
-        self.downloads_panel.remove_download(download_id)
-        self.downloads_panel.add_completed_item({
-            'item_id': download_id, 'channel_name': download_id,
-            'filepath': filepath, 'item_type': 'download',
-            'state': 'completed', 'completed_at': datetime.now(),
+        self._remove_download_rows(download_id)
+        self._show_finished_item(download_id, {
+            'channel_name': download_id, 'filepath': filepath,
+            'item_type': 'download', 'state': 'completed',
         })
 
     def on_download_error(self, download_id, error_message):
         logger.error(f"Download error: {error_message}")
-        self._active_download_id = None
-        self.downloads_panel.remove_download(download_id)
-        self.downloads_panel.remove_queued_download(download_id)
-        self.downloads_panel.add_completed_item({
-            'item_id': download_id, 'channel_name': download_id,
-            'filepath': '', 'item_type': 'download',
-            'state': 'failed', 'error_message': error_message,
-            'completed_at': datetime.now(),
+        self._remove_download_rows(download_id)
+        self._show_finished_item(download_id, {
+            'channel_name': download_id, 'filepath': '',
+            'item_type': 'download', 'state': 'failed', 'error_message': error_message,
+        })
+
+    def _on_download_cancelled(self, download_id):
+        logger.info(f"Download cancelled: {download_id}")
+        self._remove_download_rows(download_id)
+        self._show_finished_item(download_id, {
+            'channel_name': download_id, 'filepath': '',
+            'item_type': 'download', 'state': 'cancelled',
         })
 
     def on_recording_started(self, recording_id):
         logger.info(f"Recording started: {recording_id}")
-        channel_name = recording_id
-        for name, rid in self.active_recordings.items():
-            if rid == recording_id:
-                channel_name = name
-                break
+        channel_name = self.download_manager.get_recording_channel_name(recording_id) or recording_id
         self.downloads_panel.add_active_recording(recording_id, channel_name)
+        self._update_record_download_button()
 
     def on_recording_stopped(self, recording_id, filepath):
         logger.info(f"Recording stopped: {filepath}")
         self.downloads_panel.remove_recording(recording_id)
-        channel_name = recording_id
-        for name, rid in list(self.active_recordings.items()):
-            if rid == recording_id:
-                channel_name = name
-                break
-        self.downloads_panel.add_completed_item({
-            'item_id': recording_id, 'channel_name': channel_name,
-            'filepath': filepath, 'item_type': 'recording',
-            'state': 'completed', 'completed_at': datetime.now(),
+        self._show_finished_item(recording_id, {
+            'channel_name': recording_id, 'filepath': filepath,
+            'item_type': 'recording', 'state': 'completed',
         })
-        for name, rid in list(self.active_recordings.items()):
-            if rid == recording_id:
-                del self.active_recordings[name]
-                break
         self._update_record_download_button()
 
     def _on_recording_error(self, recording_id, error_message):
+        # Emitted once, after the manager has already stopped and released
+        # the recording.
         logger.error(f"Recording error: {recording_id} - {error_message}")
+        self.downloads_panel.remove_recording(recording_id)
+        self._show_finished_item(recording_id, {
+            'channel_name': recording_id, 'filepath': '',
+            'item_type': 'recording', 'state': 'failed', 'error_message': error_message,
+        })
+        self._update_record_download_button()
+        item = self.download_manager.get_completed_item(recording_id) or {}
+        name = item.get('channel_name', recording_id)
+        self.show_toast(f"Recording of '{name}' stopped: {error_message}", level="warning")
 
     def _on_download_queued(self, download_id, channel_name, position):
         self.downloads_panel.add_queued_download(download_id, channel_name, position)
@@ -1367,6 +1382,10 @@ class ChooseChannelScreen(QWidget):
         if self.fullscreen_view:
             self.fullscreen_view.close()
             self.fullscreen_view = None
+        # Volume may have changed in fullscreen; reflect it without re-emitting.
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(self.shared_player.volume)
+        self.volume_slider.blockSignals(False)
         QTimer.singleShot(150, lambda: self.shared_player.transition_to_embedded())
 
     # ============================================================
@@ -1389,8 +1408,39 @@ class ChooseChannelScreen(QWidget):
         self._perform_full_cleanup()
         event.accept()
 
+    def _disconnect_external_signals(self):
+        """
+        Disconnect from objects that outlive this screen (the shared player
+        singleton and the controller). Otherwise a retired screen keeps
+        reacting - e.g. a second error dialog after logout + login.
+        """
+        sp = self.shared_player
+        pairs = [
+            (sp.stream_error, self._on_stream_error),
+            (sp.connection_timeout, self._on_connection_timeout),
+            (sp.buffering, self._on_buffering),
+            (sp.audio_tracks_available, self._on_audio_tracks_available),
+            (sp.subtitles_available, self._on_subtitles_available),
+            (sp.retry_started, self._on_retry_started),
+            (sp.retry_exhausted, self._on_retry_exhausted),
+            (sp.playback_started, self._on_playback_started),
+            (sp.quality_variants_available, self._on_quality_variants_available),
+            (self.controller.data_loaded, self.on_data_loaded),
+            (self.controller.error_occurred, self.show_error),
+        ]
+        for sig, slot in pairs:
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+
     def _perform_full_cleanup(self, for_logout=False):
+        # Idempotent: logout, closeEvent and app-exit cleanup may all call this.
+        if getattr(self, '_cleaned_up', False):
+            return
+        self._cleaned_up = True
         logger.info(f"Performing cleanup (for_logout={for_logout})")
+        self._disconnect_external_signals()
         if hasattr(self, 'recording_scheduler'):
             try:
                 self.recording_scheduler.stop()
