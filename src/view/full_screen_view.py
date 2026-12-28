@@ -17,6 +17,7 @@ controller.
 """
 import sys
 import logging
+from src.view import ruby
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QPushButton, QLabel, QFrame, QSlider, QComboBox,
                              QFileDialog, QProgressBar)
@@ -47,47 +48,6 @@ WINDOW_ICON_PATH = resource_path("Assets/iptv-logo2.ico")
 # ---------------------------------------------------------------------------
 #  Styles
 # ---------------------------------------------------------------------------
-COMBO_STYLE = """
-    QComboBox {
-        background-color: #2a2a2a; color: #ddd;
-        border: 1px solid #555; border-radius: 4px;
-        padding: 3px 6px; min-width: 100px;
-        font-size: 11px; font-family: 'Segoe UI', Arial, sans-serif;
-    }
-    QComboBox:hover { border: 1px solid #E50914; }
-    QComboBox::drop-down { border: none; }
-    QComboBox QAbstractItemView {
-        background-color: #2a2a2a; color: #ddd;
-        selection-background-color: #E50914;
-    }
-"""
-
-ROW1_BUTTON_STYLE = """
-    QPushButton {
-        background-color: rgba(229,9,20,0.85); border: none; color: white;
-        padding: 6px 14px; font-size: 13px; font-weight: bold;
-        margin: 2px 1px; border-radius: 6px;
-        font-family: 'Segoe UI', Arial, sans-serif;
-    }
-    QPushButton:hover { background-color: rgba(229,9,20,1); }
-    QPushButton:pressed { background-color: rgba(191,8,17,1); }
-"""
-
-ROW2_BUTTON_STYLE = """
-    QPushButton {
-        background-color: rgba(44,44,44,0.8);
-        border: 1px solid #555; color: white;
-        padding: 5px 10px; font-size: 12px;
-        margin: 2px 1px; border-radius: 6px;
-        font-family: 'Segoe UI', Arial, sans-serif;
-    }
-    QPushButton:hover {
-        background-color: rgba(229,9,20,0.8);
-        border: 1px solid #E50914;
-    }
-"""
-
-
 # ===================================================================
 #  _OverlayWindow -- base for top-level overlay windows above VLC
 # ===================================================================
@@ -122,12 +82,12 @@ class _ControlsOverlay(_OverlayWindow):
 
     def __init__(self, parent_view, channel_name: str):
         super().__init__(parent_view)
-        self.setStyleSheet("""
+        self.setStyleSheet(ruby.BUTTONS + ruby.TRACKS + """
             QWidget#_ctrl_bg {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                     stop:0 rgba(0,0,0,0),
-                    stop:0.3 rgba(0,0,0,100),
-                    stop:1 rgba(0,0,0,220));
+                    stop:0.3 rgba(14,14,22,165),
+                    stop:1 rgba(14,14,22,246));
             }
             QLabel { background: transparent; color: #fff;
                      font-family: 'Segoe UI', Arial, sans-serif; }
@@ -147,17 +107,15 @@ class _ControlsOverlay(_OverlayWindow):
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
-        self.back_button = QPushButton("Back")
+        self.back_button = ruby.button("Back", "prev")
         self.back_button.setToolTip("Return to channel browser (Escape)")
         self.back_button.setCursor(Qt.PointingHandCursor)
-        self.back_button.setStyleSheet(ROW1_BUTTON_STYLE)
         self.back_button.setFocusPolicy(Qt.NoFocus)
         row1.addWidget(self.back_button)
 
-        self.play_pause_button = QPushButton("Pause")
+        self.play_pause_button = ruby.button("Pause", tone="primary")
         self.play_pause_button.setToolTip("Play / Pause (Space)")
         self.play_pause_button.setCursor(Qt.PointingHandCursor)
-        self.play_pause_button.setStyleSheet(ROW1_BUTTON_STYLE)
         self.play_pause_button.setFocusPolicy(Qt.NoFocus)
         row1.addWidget(self.play_pause_button)
 
@@ -171,15 +129,6 @@ class _ControlsOverlay(_OverlayWindow):
         self.volume_slider.setToolTip("Volume (0-100)")
         self.volume_slider.setFixedWidth(120)
         self.volume_slider.setFocusPolicy(Qt.NoFocus)
-        self.volume_slider.setStyleSheet("""
-            QSlider::groove:horizontal {
-                height: 4px; background: #444; border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                background: #E50914; width: 12px; margin: -4px 0;
-                border-radius: 6px;
-            }
-        """)
         row1.addWidget(self.volume_slider)
 
         self.volume_percent_label = QLabel(f"{DEFAULT_VOLUME}%")
@@ -191,7 +140,7 @@ class _ControlsOverlay(_OverlayWindow):
 
         self.channel_label = QLabel(channel_name)
         self.channel_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.channel_label.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.channel_label.setStyleSheet("font-size: 16px; font-weight:600;")
         row1.addWidget(self.channel_label)
 
         layout.addLayout(row1)
@@ -204,39 +153,35 @@ class _ControlsOverlay(_OverlayWindow):
         a_lbl = QLabel("Audio:")
         a_lbl.setStyleSheet(lbl_s)
         row2.addWidget(a_lbl)
-        self.audio_combo = QComboBox()
+        self.audio_combo = ruby.TrackCombo()
         self.audio_combo.setMinimumWidth(120)
         self.audio_combo.setToolTip("Select audio track")
-        self.audio_combo.setStyleSheet(COMBO_STYLE)
         self.audio_combo.setFocusPolicy(Qt.NoFocus)
         row2.addWidget(self.audio_combo)
 
         s_lbl = QLabel("Subs:")
         s_lbl.setStyleSheet(lbl_s)
         row2.addWidget(s_lbl)
-        self.subtitle_combo = QComboBox()
+        self.subtitle_combo = ruby.TrackCombo()
         self.subtitle_combo.setMinimumWidth(120)
         self.subtitle_combo.setToolTip("Select subtitle track")
-        self.subtitle_combo.setStyleSheet(COMBO_STYLE)
         self.subtitle_combo.setFocusPolicy(Qt.NoFocus)
         row2.addWidget(self.subtitle_combo)
 
-        self.load_subtitle_button = QPushButton("Load SRT")
+        self.load_subtitle_button = ruby.button("Load SRT", "captions")
         self.load_subtitle_button.setToolTip(
             "Load external subtitle file (.srt, .sub, .ass)")
         self.load_subtitle_button.setCursor(Qt.PointingHandCursor)
-        self.load_subtitle_button.setStyleSheet(ROW2_BUTTON_STYLE)
         self.load_subtitle_button.setFocusPolicy(Qt.NoFocus)
         row2.addWidget(self.load_subtitle_button)
 
         q_lbl = QLabel("Quality:")
         q_lbl.setStyleSheet(lbl_s)
         row2.addWidget(q_lbl)
-        self.quality_combo = QComboBox()
+        self.quality_combo = ruby.TrackCombo()
         self.quality_combo.setMinimumWidth(100)
         self.quality_combo.setToolTip("Select stream quality")
         self.quality_combo.addItem("Auto", 0)
-        self.quality_combo.setStyleSheet(COMBO_STYLE)
         self.quality_combo.setFocusPolicy(Qt.NoFocus)
         row2.addWidget(self.quality_combo)
 
@@ -267,7 +212,7 @@ class _RetryOverlay(_OverlayWindow):
             QWidget {
                 background-color: rgba(20,20,20,0.92);
                 border-radius: 10px;
-                border: 2px solid #E50914;
+                border: 2px solid #ff5266;
             }
         """)
         cl = QVBoxLayout(container)
@@ -297,7 +242,7 @@ class _RetryOverlay(_OverlayWindow):
                 background-color: #333; border: none; border-radius: 3px;
             }
             QProgressBar::chunk {
-                background-color: #E50914; border-radius: 3px;
+                background-color: #ff5266; border-radius: 3px;
             }
         """)
         cl.addWidget(progress)
@@ -306,14 +251,7 @@ class _RetryOverlay(_OverlayWindow):
         self.cancel_button.setFixedWidth(100)
         self.cancel_button.setCursor(Qt.PointingHandCursor)
         self.cancel_button.setFocusPolicy(Qt.NoFocus)
-        self.cancel_button.setStyleSheet("""
-            QPushButton {
-                background-color: #444; color: white; border: none;
-                padding: 8px 16px; border-radius: 4px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #E50914; }
-            QPushButton:pressed { background-color: #BF0811; }
-        """)
+        self.cancel_button.setStyleSheet(ruby.BUTTONS)
         cl.addWidget(self.cancel_button, alignment=Qt.AlignCenter)
 
         outer.addWidget(container)

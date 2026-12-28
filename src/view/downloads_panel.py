@@ -10,6 +10,7 @@ import logging
 import os
 from datetime import datetime
 
+from src.view import ruby
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QProgressBar, QScrollArea, QFrame, QSizePolicy
@@ -59,46 +60,10 @@ def _format_elapsed(seconds: int) -> str:
 # ========================== Item Widgets ==========================
 
 ITEM_STYLE = """
-    QWidget#itemWidget {
-        background-color: #222;
-        border-radius: 6px;
-        padding: 4px;
-    }
+    QWidget#itemWidget { background:#22222c; border:1px solid #373743; border-radius:8px; }
 """
-
-SMALL_BUTTON_STYLE = """
-    QPushButton {
-        background-color: #444;
-        color: #ccc;
-        border: none;
-        padding: 4px 10px;
-        border-radius: 4px;
-        font-size: 11px;
-        font-weight: 600;
-    }
-    QPushButton:hover {
-        background-color: #555;
-        color: #fff;
-    }
-    QPushButton:pressed {
-        background-color: #333;
-    }
-"""
-
-STOP_BUTTON_STYLE = """
-    QPushButton {
-        background-color: #8B0000;
-        color: #fff;
-        border: none;
-        padding: 4px 10px;
-        border-radius: 4px;
-        font-size: 11px;
-        font-weight: 600;
-    }
-    QPushButton:hover {
-        background-color: #A00000;
-    }
-"""
+SMALL_BUTTON_STYLE = ruby.BUTTONS + "QPushButton { padding:4px; font-size:12px; }"
+STOP_BUTTON_STYLE = SMALL_BUTTON_STYLE + "QPushButton { color:#ff8393; background:#4b2131; }"
 
 
 class DownloadItemWidget(QWidget):
@@ -128,13 +93,13 @@ class DownloadItemWidget(QWidget):
 
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setStyleSheet(SMALL_BUTTON_STYLE)
-        self.pause_btn.setFixedWidth(55)
+        self.pause_btn.setFixedWidth(70)
         self.pause_btn.clicked.connect(self._on_pause_resume)
         row1.addWidget(self.pause_btn)
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setStyleSheet(SMALL_BUTTON_STYLE)
-        self.cancel_btn.setFixedWidth(55)
+        self.cancel_btn.setFixedWidth(70)
         self.cancel_btn.clicked.connect(lambda: self.cancel_clicked.emit(self.download_id))
         row1.addWidget(self.cancel_btn)
 
@@ -151,7 +116,7 @@ class DownloadItemWidget(QWidget):
                 background-color: #333;
             }
             QProgressBar::chunk {
-                background-color: #E50914;
+                background-color: #ff5266;
                 border-radius: 3px;
             }
         """)
@@ -159,7 +124,7 @@ class DownloadItemWidget(QWidget):
 
         # Row 3: status text (size, speed, ETA)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #888; font-size: 11px; background: transparent;")
+        self.status_label.setStyleSheet("color: #b7b7c1; font-size: 11px; background: transparent;")
         layout.addWidget(self.status_label)
 
     def _on_pause_resume(self):
@@ -220,7 +185,7 @@ class DownloadItemWidget(QWidget):
                 background-color: #333;
             }
             QProgressBar::chunk {
-                background-color: #E50914;
+                background-color: #ff5266;
                 border-radius: 3px;
             }
         """)
@@ -243,7 +208,7 @@ class RecordingItemWidget(QWidget):
 
         # Recording indicator
         self.indicator = QLabel("REC")
-        self.indicator.setStyleSheet("color: #E50914; font-size: 10px; font-weight: 700; background: transparent;")
+        self.indicator.setStyleSheet("color: #ff5266; font-size: 10px; font-weight: 700; background: transparent;")
         self.indicator.setFixedWidth(28)
         layout.addWidget(self.indicator)
 
@@ -254,7 +219,7 @@ class RecordingItemWidget(QWidget):
 
         # Elapsed time
         self.elapsed_label = QLabel("00:00")
-        self.elapsed_label.setStyleSheet("color: #E50914; font-size: 12px; font-weight: 600; background: transparent;")
+        self.elapsed_label.setStyleSheet("color: #ff5266; font-size: 12px; font-weight: 600; background: transparent;")
         layout.addWidget(self.elapsed_label)
 
         # Stop button
@@ -288,12 +253,12 @@ class QueuedItemWidget(QWidget):
         layout.addWidget(self.name_label, 1)
 
         self.position_label = QLabel(f"#{position} in queue")
-        self.position_label.setStyleSheet("color: #666; font-size: 11px; background: transparent;")
+        self.position_label.setStyleSheet("color: #a9a9b9; font-size: 11px; background: transparent;")
         layout.addWidget(self.position_label)
 
         cancel_btn = QPushButton("Cancel")
         cancel_btn.setStyleSheet(SMALL_BUTTON_STYLE)
-        cancel_btn.setFixedWidth(55)
+        cancel_btn.setFixedWidth(70)
         cancel_btn.clicked.connect(lambda: self.cancel_clicked.emit(self.download_id))
         layout.addWidget(cancel_btn)
 
@@ -321,7 +286,7 @@ class CompletedItemWidget(QWidget):
             icon_color = "#4CAF50"
         elif state == 'failed':
             icon_text = "ERR"
-            icon_color = "#E50914"
+            icon_color = "#ff5266"
         elif state == 'cancelled':
             icon_text = "--"
             icon_color = "#888"
@@ -360,7 +325,7 @@ class CompletedItemWidget(QWidget):
             detail_parts.append(item_data['error_message'][:40])
 
         detail_label = QLabel(" | ".join(detail_parts))
-        detail_label.setStyleSheet("color: #666; font-size: 10px; background: transparent;")
+        detail_label.setStyleSheet("color: #a9a9b9; font-size: 10px; background: transparent;")
         info_layout.addWidget(detail_label)
 
         layout.addLayout(info_layout, 1)
@@ -401,7 +366,7 @@ class SectionWidget(QWidget):
 
         self._title_label = QLabel(title)
         self._title_label.setStyleSheet(
-            "color: #666; font-size: 10px; font-weight: bold; "
+            "color: #a9a9b9; font-size: 10px; font-weight: bold; "
             "text-transform: uppercase; background: transparent; padding-left: 4px;"
         )
         layout.addWidget(self._title_label)
@@ -474,21 +439,11 @@ class DownloadsPanel(QWidget):
         layout.setSpacing(0)
 
         # Toggle button
-        self.toggle_button = QPushButton("v  Downloads & Recordings")
+        self.toggle_button = ruby.button("Downloads && Recordings", "dl")
         self.toggle_button.setStyleSheet("""
-            QPushButton {
-                background-color: #1a1a1a;
-                color: #888;
-                border: none;
-                border-top: 1px solid #333;
-                padding: 6px 12px;
-                font-size: 12px;
-                text-align: left;
-            }
-            QPushButton:hover {
-                background-color: #222;
-                color: #ccc;
-            }
+            QPushButton { background:#1c1c24; text-align:left; padding:12px 16px;
+                          border-radius:10px; border:1px solid #33333e; }
+            QPushButton:hover { background:#292931; }
         """)
         self.toggle_button.setCursor(Qt.PointingHandCursor)
         self.toggle_button.clicked.connect(self._toggle)
@@ -496,7 +451,7 @@ class DownloadsPanel(QWidget):
 
         # Collapsible content area
         self._content_widget = QWidget()
-        self._content_widget.setStyleSheet("background-color: #1a1a1a;")
+        self._content_widget.setStyleSheet("background-color: #17171f;")
 
         content_layout = QVBoxLayout(self._content_widget)
         content_layout.setContentsMargins(8, 4, 8, 8)
@@ -505,6 +460,7 @@ class DownloadsPanel(QWidget):
         # Scroll area
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(100)
         scroll.setMaximumHeight(300)
         scroll.setStyleSheet("""
             QScrollArea {
@@ -512,7 +468,7 @@ class DownloadsPanel(QWidget):
                 background: transparent;
             }
             QScrollBar:vertical {
-                background: #1a1a1a;
+                background: #17171f;
                 width: 8px;
                 border-radius: 4px;
             }
@@ -573,13 +529,13 @@ class DownloadsPanel(QWidget):
         if q_count:
             parts.append(f"{q_count} queued")
 
-        arrow = "^" if self._expanded else "v"
+        arrow = "▴" if self._expanded else "▾"
 
         if parts:
             summary = " | ".join(parts)
-            self.toggle_button.setText(f"{arrow}  Downloads & Recordings  ({summary})")
+            self.toggle_button.setText(f"{arrow}  Downloads && Recordings  ({summary})")
         else:
-            self.toggle_button.setText(f"{arrow}  Downloads & Recordings")
+            self.toggle_button.setText(f"{arrow}  Downloads && Recordings")
 
     def _ensure_visible(self):
         """Auto-expand the panel content when items are added."""

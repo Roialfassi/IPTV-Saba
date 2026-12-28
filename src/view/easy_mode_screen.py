@@ -1,6 +1,7 @@
 import logging
 import sys
 from typing import List, Dict, Optional
+from src.view import ruby
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QPushButton, QLabel, QFrame, QMessageBox, QProgressBar, QSlider)
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSize
@@ -75,28 +76,14 @@ class EasyModeScreen(QWidget):
         """Initialize the user interface components."""
         self.setWindowTitle('IPTV Easy Mode')
         self.setWindowIcon(QIcon(WINDOW_ICON_PATH))
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #141414;
-                color: #FFFFFF;
-                font-family: 'Segoe UI', Arial, sans-serif;
-            }
-            QLabel {
-                font-size: 24px;
-                font-weight: bold;
-            }
-            QProgressBar {
-                border: 2px solid grey;
-                border-radius: 5px;
-                text-align: center;
-            }
-            QProgressBar::chunk {
-                background-color: rgba(229, 9, 20, 0.8);
-                width: 10px;
-                margin: 0.5px;
-            }
+        self.setObjectName("studio")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet(ruby.STYLE + """
+            QWidget#deck QLabel { font-size:22px; font-weight:600; }
+            QWidget#deck QPushButton { font-size:17px; padding:11px 18px; }
+            QWidget#deck QPushButton#vol { padding:5px; font-size:15px; }
         """)
-
+        self.resize(1100, 700)
         main_layout = QVBoxLayout()
         self.setLayout(main_layout)
 
@@ -107,7 +94,9 @@ class EasyModeScreen(QWidget):
 
         # Controls overlay
         self.controls_widget = QWidget(self)
+        self.controls_widget.setObjectName("deck")
         controls_layout = QVBoxLayout(self.controls_widget)
+        controls_layout.setSpacing(10)
         controls_layout.setAlignment(Qt.AlignBottom)
 
         # Channel info
@@ -125,85 +114,21 @@ class EasyModeScreen(QWidget):
         self.prev_button = QPushButton("\u25C0  Previous")
         self.prev_button.setToolTip("Previous channel (Left arrow)")
         self.prev_button.clicked.connect(self.previous_channel)
-        self.prev_button.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(229, 9, 20, 0.8);
-                border: none;
-                color: white;
-                padding: 14px 24px;
-                text-align: center;
-                font-size: 20px;
-                font-weight: bold;
-                min-width: 150px;
-                margin: 4px 2px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: rgba(229, 9, 20, 1);
-            }
-        """)
         buttons_layout.addWidget(self.prev_button)
 
         self.next_button = QPushButton("Next  \u25B6")
         self.next_button.setToolTip("Next channel (Right arrow)")
         self.next_button.clicked.connect(self.next_channel)
-        self.next_button.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(229, 9, 20, 0.8);
-                border: none;
-                color: white;
-                padding: 14px 24px;
-                text-align: center;
-                font-size: 20px;
-                font-weight: bold;
-                min-width: 150px;
-                margin: 4px 2px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: rgba(229, 9, 20, 1);
-            }
-        """)
         buttons_layout.addWidget(self.next_button)
 
         self.exit_button = QPushButton("Exit Easy Mode")
         self.exit_button.setToolTip("Return to main interface (Escape)")
         self.exit_button.clicked.connect(self.exit_easy_mode)
-        self.exit_button.setStyleSheet("""
-            QPushButton {
-                background-color: #444444;
-                border: 1px solid #666;
-                color: white;
-                padding: 14px 24px;
-                text-align: center;
-                font-size: 20px;
-                font-weight: bold;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #555555;
-            }
-        """)
         buttons_layout.addWidget(self.exit_button)
 
         self.fullscreen_button = QPushButton("Fullscreen")
         self.fullscreen_button.setToolTip("Toggle fullscreen (F)")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
-        self.fullscreen_button.setStyleSheet("""
-            QPushButton {
-                background-color: #2c5282;
-                border: 1px solid #3b6aa0;
-                color: white;
-                padding: 14px 24px;
-                text-align: center;
-                font-size: 20px;
-                font-weight: bold;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #3b6aa0;
-            }
-        """)
         buttons_layout.addWidget(self.fullscreen_button)
 
         controls_layout.addLayout(buttons_layout)
@@ -217,19 +142,6 @@ class EasyModeScreen(QWidget):
         self.vol_down_button.setToolTip("Decrease volume (Down arrow)")
         self.vol_down_button.clicked.connect(lambda: self._adjust_volume_step(-5))
         self.vol_down_button.setFixedSize(70, 50)
-        self.vol_down_button.setStyleSheet("""
-            QPushButton {
-                background-color: #444444;
-                border: 1px solid #666;
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #555555;
-            }
-        """)
         volume_layout.addWidget(self.vol_down_button)
 
         self.volume_label = QLabel(f"{DEFAULT_VOLUME}%")
@@ -242,19 +154,6 @@ class EasyModeScreen(QWidget):
         self.vol_up_button.setToolTip("Increase volume (Up arrow)")
         self.vol_up_button.clicked.connect(lambda: self._adjust_volume_step(5))
         self.vol_up_button.setFixedSize(70, 50)
-        self.vol_up_button.setStyleSheet("""
-            QPushButton {
-                background-color: #444444;
-                border: 1px solid #666;
-                color: white;
-                font-size: 16px;
-                font-weight: bold;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #555555;
-            }
-        """)
         volume_layout.addWidget(self.vol_up_button)
 
         # Keep the slider for programmatic use but also as an option
@@ -268,6 +167,16 @@ class EasyModeScreen(QWidget):
 
         controls_layout.addLayout(volume_layout)
 
+        self.prev_button.setText("Previous")
+        self.prev_button.setIcon(ruby.icon("prev"))
+        self.next_button.setText("Next")
+        self.next_button.setIcon(ruby.icon("next"))
+        self.prev_button.setObjectName("primary")
+        self.next_button.setObjectName("primary")
+        self.fullscreen_button.setIcon(ruby.icon("full"))
+        self.exit_button.setIcon(ruby.icon("out"))
+        self.vol_up_button.setObjectName("vol")
+        self.vol_down_button.setObjectName("vol")
         main_layout.addWidget(self.controls_widget)
 
         # Set up the VLC player

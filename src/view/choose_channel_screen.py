@@ -4,8 +4,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from src.view import ruby
 from PyQt5.QtWidgets import (
-    QWidget, QLabel, QListWidget, QVBoxLayout, QHBoxLayout,
+    QWidget, QLabel, QVBoxLayout, QHBoxLayout,
     QLineEdit, QPushButton, QSlider, QMessageBox, QSplitter,
     QApplication, QSizePolicy, QMenu, QAction, QGraphicsOpacityEffect,
     QComboBox, QFileDialog, QFrame, QListWidgetItem, QStackedLayout,
@@ -37,55 +38,9 @@ WINDOW_ICON_PATH = resource_path("Assets/iptv-logo2.ico")
 MAX_DISPLAY_CHANNELS = 200  # Cap channel list display for performance
 
 # ============================================================
-#  Compact icon-style button factory
+#  Loader and playback views
 # ============================================================
-_ICON_BTN = """
-    QPushButton {{
-        background: {bg};
-        color: #fff;
-        border: none;
-        border-radius: {rad}px;
-        font-size: {fs}px;
-        font-weight: 700;
-        padding: {pad};
-        min-width: {mw}px;
-        min-height: {mh}px;
-    }}
-    QPushButton:hover {{ background: {hover}; }}
-    QPushButton:pressed {{ background: {pressed}; }}
-    QPushButton:disabled {{ background: #333; color: #666; }}
-"""
 
-def _icon_btn(text, tooltip, bg="#E50914", hover="#F6121D", pressed="#b00710",
-              rad=6, fs=14, pad="4px 10px", mw=32, mh=28):
-    b = QPushButton(text)
-    b.setToolTip(tooltip)
-    b.setCursor(Qt.PointingHandCursor)
-    b.setStyleSheet(_ICON_BTN.format(
-        bg=bg, hover=hover, pressed=pressed,
-        rad=rad, fs=fs, pad=pad, mw=mw, mh=mh))
-    return b
-
-def _combo(tooltip, min_w=90):
-    c = QComboBox()
-    c.setMinimumWidth(min_w)
-    c.setToolTip(tooltip)
-    c.setStyleSheet("""
-        QComboBox {
-            background: #2a2a2a; color: #ddd; border: 1px solid #444;
-            border-radius: 4px; padding: 3px 6px; font-size: 11px;
-        }
-        QComboBox:hover { border-color: #E50914; }
-        QComboBox::drop-down { border: none; }
-        QComboBox QAbstractItemView {
-            background: #2a2a2a; color: #ddd;
-            selection-background-color: #E50914;
-        }
-    """)
-    return c
-
-
-# ============================================================
 #  LoaderWorker  (unchanged logic, kept in same file)
 # ============================================================
 
@@ -154,38 +109,36 @@ class LoaderWorker(QObject):
 # ============================================================
 
 class LoadingOverlay(QWidget):
-    SPINNER_CHARS = ['\u280B', '\u2819', '\u2839', '\u2838', '\u283C', '\u2834', '\u2826', '\u2827', '\u2807', '\u280F']
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setStyleSheet("background-color: rgba(0, 0, 0, 180);")
-        layout = QVBoxLayout(self)
-        layout.setAlignment(Qt.AlignCenter)
-
-        self.spinner_index = 0
-        self.spinner_label = QLabel(self.SPINNER_CHARS[0])
-        self.spinner_label.setAlignment(Qt.AlignCenter)
-        self.spinner_label.setStyleSheet("font-size: 70px; color: #E50914;")
-        layout.addWidget(self.spinner_label)
-
-        self.text_label = QLabel("Loading channels...")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setObjectName("shade")
+        self.setStyleSheet("QWidget#shade {background:rgba(5,5,12,200);}")
+        outer = QVBoxLayout(self)
+        outer.setAlignment(Qt.AlignCenter)
+        card = QFrame()
+        card.setObjectName("card")
+        card.setFixedWidth(360)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 24, 24, 28)
+        self.spinner_label = ruby.Spinner()
+        layout.addWidget(self.spinner_label, 0, Qt.AlignCenter)
+        self.text_label = QLabel("Loading channels…")
+        self.text_label.setTextFormat(Qt.PlainText)
+        self.text_label.setWordWrap(True)
         self.text_label.setAlignment(Qt.AlignCenter)
-        self.text_label.setStyleSheet("font-size: 20px; color: white; margin-top: 10px;")
+        self.text_label.setStyleSheet("font-size:18px; font-weight:600")
         layout.addWidget(self.text_label)
-
+        outer.addWidget(card)
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.rotate_spinner)
-        self.timer.start(80)
+        self.timer.timeout.connect(self.spinner_label.advance)
         self.hide()
-
-    def rotate_spinner(self):
-        self.spinner_index = (self.spinner_index + 1) % len(self.SPINNER_CHARS)
-        self.spinner_label.setText(self.SPINNER_CHARS[self.spinner_index])
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.timer.start(40)
         self.opacity_effect = QGraphicsOpacityEffect(self)
         self.setGraphicsEffect(self.opacity_effect)
         self.opacity_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
@@ -323,253 +276,149 @@ class ChooseChannelScreen(QWidget):
 
         QTimer.singleShot(100, self.load_playlist_with_progress)
 
-    # ── master stylesheet ───────────────────────────────────
-    _STYLESHEET = """
-        QWidget {
-            background: #0e0e0e;
-            color: #FFFFFF;
-            font-family: 'Segoe UI', Arial, sans-serif;
-        }
-        QWidget#header {
-            background: #141414;
-            border-bottom: 1px solid #222;
-        }
-        QWidget#sidebar {
-            background: #141414;
-        }
-        QListWidget {
-            background: #1a1a1a;
-            border: 1px solid #2a2a2a;
-            border-radius: 6px;
-            padding: 2px;
-            font-size: 13px;
-            outline: none;
-        }
-        QListWidget::item {
-            padding: 5px 8px;
-            border-radius: 4px;
-        }
-        QListWidget::item:selected {
-            background: #E50914;
-        }
-        QListWidget::item:hover:!selected {
-            background: #252525;
-        }
-        QLineEdit {
-            background: #1e1e1e;
-            border: 1px solid #333;
-            border-radius: 6px;
-            padding: 6px 10px;
-            font-size: 13px;
-            color: #ddd;
-        }
-        QLineEdit:focus { border-color: #E50914; }
-        QSlider::groove:horizontal {
-            height: 4px; background: #444; border-radius: 2px;
-        }
-        QSlider::handle:horizontal {
-            background: #E50914; width: 12px; margin: -4px 0; border-radius: 6px;
-        }
-        QTabBar::tab {
-            background: #1a1a1a;
-            color: #888;
-            border: none;
-            padding: 5px 8px;
-            min-width: 50px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        QTabBar::tab:selected {
-            color: #E50914;
-            border-bottom: 2px solid #E50914;
-        }
-        QTabBar::tab:hover:!selected { color: #ccc; }
-    """
-
-    # ── build UI ────────────────────────────────────────────
     def _build_ui(self):
         self.setWindowTitle("IPTV Saba")
         self.setWindowIcon(QIcon(WINDOW_ICON_PATH))
+        self.setObjectName("studio")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet(ruby.STYLE)
         self.setMinimumSize(900, 600)
         self.resize(1280, 750)
-        self.setStyleSheet(self._STYLESHEET)
-
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        # ──── Header ────────────────────────────────────────
         header = QWidget()
         header.setObjectName("header")
-        header.setFixedHeight(44)
+        header.setFixedHeight(62)
         hl = QHBoxLayout(header)
-        hl.setContentsMargins(14, 0, 14, 0)
+        hl.setContentsMargins(20, 0, 20, 0)
         hl.setSpacing(12)
-
-        title = QLabel("IPTV Saba")
-        title.setStyleSheet("font-size: 16px; font-weight: 800; color: #E50914; background: transparent;")
-        hl.addWidget(title)
-
-        self.now_playing_label = QLabel("")
-        self.now_playing_label.setStyleSheet("font-size: 13px; color: #999; background: transparent;")
+        hl.addWidget(ruby.brand())
+        self.now_playing_label = QLabel()
+        self.now_playing_label.setObjectName("muted")
+        self.now_playing_label.setTextFormat(Qt.PlainText)
+        self.now_playing_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         hl.addWidget(self.now_playing_label, 1)
-
-        self.refresh_button = _icon_btn("Refresh", "Reload the playlist from its source",
-                                        bg="#333", hover="#444", pressed="#222",
-                                        fs=12, pad="5px 14px", mw=64, mh=26)
+        self.refresh_button = ruby.button("Refresh", "refresh", tip="Reload playlist")
+        self.logout_button = ruby.button("Logout", "out", tip="Return to profile selection")
         hl.addWidget(self.refresh_button)
-
-        self.logout_button = _icon_btn("Logout", "Return to profile selection",
-                                        bg="#333", hover="#444", pressed="#222",
-                                        fs=12, pad="5px 14px", mw=60, mh=26)
         hl.addWidget(self.logout_button)
         root.addWidget(header)
-
-        # ──── Body splitter ─────────────────────────────────
         body = QSplitter(Qt.Horizontal)
-        body.setHandleWidth(1)
-        body.setStyleSheet("QSplitter::handle { background: #222; }")
+        body.setHandleWidth(5)
+        body.setStyleSheet("QSplitter::handle:hover { background:#b62e49; }")
+        body.setChildrenCollapsible(False)
         root.addWidget(body, 1)
-
-        # ──── LEFT SIDEBAR ──────────────────────────────────
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
+        sidebar.setMinimumWidth(220)
         sl = QVBoxLayout(sidebar)
-        sl.setContentsMargins(10, 10, 6, 10)
-        sl.setSpacing(6)
-
-        # Groups section
-        gl = QLabel("GROUPS")
-        gl.setStyleSheet("font-size: 10px; font-weight: 700; color: #555; letter-spacing: 1px; background: transparent;")
-        sl.addWidget(gl)
-
+        sl.setContentsMargins(14, 16, 12, 10)
+        sl.setSpacing(9)
+        heading = QHBoxLayout()
+        label = QLabel("GROUPS")
+        label.setObjectName("overline")
+        heading.addWidget(label)
+        heading.addStretch()
+        self.group_count = QLabel()
+        self.group_count.setObjectName("muted")
+        heading.addWidget(self.group_count)
+        sl.addLayout(heading)
         self.group_search_bar = QLineEdit()
-        self.group_search_bar.setPlaceholderText("Search groups...")
+        self.channel_search_bar = QLineEdit()
+        for field, placeholder in ((self.group_search_bar, "Search groups…"),
+                                   (self.channel_search_bar, "Search channels…")):
+            field.setPlaceholderText(placeholder)
+            field.setClearButtonEnabled(True)
+            field.addAction(ruby.icon("search", "#a8a8ba"), QLineEdit.LeadingPosition)
         sl.addWidget(self.group_search_bar)
-
-        self.group_list = QListWidget()
+        self.group_list = ruby.RubyList("group")
         sl.addWidget(self.group_list, 1)
-
-        # Channels section
-        sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setStyleSheet("color: #222;")
-        sl.addWidget(sep)
-
-        # Tab bar: All | Favorites | History
         self.channel_tabs = QTabBar()
-        self.channel_tabs.addTab("All")
-        self.channel_tabs.addTab("Favorites")
-        self.channel_tabs.addTab("History")
+        for title in ("All", "Favorites", "History"):
+            self.channel_tabs.addTab(title)
         self.channel_tabs.setExpanding(True)
         self.channel_tabs.setDrawBase(False)
         self.channel_tabs.setDocumentMode(True)
         sl.addWidget(self.channel_tabs)
-
-        self.channel_search_bar = QLineEdit()
-        self.channel_search_bar.setPlaceholderText("Search channels...")
         sl.addWidget(self.channel_search_bar)
-
-        self.channel_list = QListWidget()
+        self.channel_list = ruby.RubyList("channel")
+        self.channel_list.favoriteClicked.connect(self._toggle_favorite)
         sl.addWidget(self.channel_list, 2)
-
         body.addWidget(sidebar)
 
-        # ──── RIGHT CONTENT ─────────────────────────────────
         right = QWidget()
         rl = QVBoxLayout(right)
-        rl.setContentsMargins(6, 8, 10, 8)
-        rl.setSpacing(6)
-
-        # Video frame
+        rl.setContentsMargins(10, 14, 16, 14)
+        rl.setSpacing(10)
+        deck = QWidget()
+        deck.setObjectName("deck")
+        dl = QVBoxLayout(deck)
+        dl.setContentsMargins(1, 1, 1, 1)
+        dl.setSpacing(0)
+        rl.addWidget(deck, 1)
         self.video_frame = QWidget()
-        self.video_frame.setMinimumHeight(240)
-        self.video_frame.setStyleSheet("background: #000; border-radius: 8px;")
-        rl.addWidget(self.video_frame, 1)
+        self.video_frame.setMinimumHeight(220)
+        self.video_frame.setStyleSheet("background:#050508; border-radius:12px;")
+        dl.addWidget(self.video_frame, 1)
 
-        # ── Transport controls bar ──────────────────────────
         transport = QWidget()
-        transport.setFixedHeight(36)
-        transport.setStyleSheet("background: transparent;")
         tl = QHBoxLayout(transport)
-        tl.setContentsMargins(0, 2, 0, 2)
-        tl.setSpacing(6)
-
-        self.play_button = _icon_btn("Play", "Play", fs=11, pad="4px 10px", mw=40, mh=26)
-        self.pause_button = _icon_btn("Pause", "Pause", fs=11, pad="4px 10px", mw=44, mh=26)
-        self.stop_button = _icon_btn("Stop", "Stop", fs=11, pad="4px 10px", mw=40, mh=26)
-        self.fullscreen_button = _icon_btn("Full", "Fullscreen",
-                                            bg="#333", hover="#444", pressed="#222",
-                                            fs=11, pad="4px 10px", mw=40, mh=26)
-
-        tl.addWidget(self.play_button)
-        tl.addWidget(self.pause_button)
-        tl.addWidget(self.stop_button)
-        tl.addWidget(self.fullscreen_button)
-
-        tl.addSpacing(8)
-        vol_icon = QLabel("Vol")
-        vol_icon.setStyleSheet("font-size: 11px; color: #888; background: transparent;")
-        vol_icon.setFixedWidth(24)
-        tl.addWidget(vol_icon)
+        tl.setContentsMargins(12, 11, 12, 11)
+        tl.setSpacing(7)
+        self.play_button = ruby.button("Play", "play", "primary")
+        self.pause_button = ruby.button("Pause", "pause")
+        self.stop_button = ruby.button("Stop", "stop")
+        self.fullscreen_button = ruby.button("Full", "full", tip="Fullscreen")
+        for btn in (self.play_button, self.pause_button, self.stop_button, self.fullscreen_button):
+            tl.addWidget(btn)
+        tl.addSpacing(4)
+        sound = QLabel()
+        sound.setPixmap(ruby.icon("speaker", "#c0c0ce").pixmap(17))
+        tl.addWidget(sound)
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(50)
-        self.volume_slider.setFixedWidth(100)
+        self.volume_slider.setMinimumWidth(65)
+        self.volume_slider.setMaximumWidth(140)
         self.volume_slider.setToolTip("Volume")
-        tl.addWidget(self.volume_slider)
-
-        tl.addStretch()
-
-        self.record_download_button = _icon_btn("Rec", "Record / Download",
-                                                 bg="#1877F2", hover="#145dbf", pressed="#0d4ea2",
-                                                 fs=11, pad="4px 12px", mw=44, mh=26)
+        tl.addWidget(self.volume_slider, 2)
+        percent = QLabel("50%")
+        percent.setObjectName("muted")
+        percent.setMinimumWidth(36)
+        self.volume_slider.valueChanged.connect(lambda value: percent.setText(f"{value}%"))
+        tl.addWidget(percent)
+        tl.addStretch(1)
+        self.record_download_button = ruby.button("Record", "rec", "rose", "Record / Download")
         self.record_download_button.setEnabled(False)
         tl.addWidget(self.record_download_button)
+        dl.addWidget(transport)
 
-        rl.addWidget(transport)
-
-        # ── Track bar (audio / subs / quality) ──────────────
         trackbar = QWidget()
-        trackbar.setFixedHeight(30)
-        trackbar.setStyleSheet("background: transparent;")
-        tbl = QHBoxLayout(trackbar)
-        tbl.setContentsMargins(0, 0, 0, 0)
-        tbl.setSpacing(8)
-
-        lbl_style = "font-size: 11px; color: #777; background: transparent;"
-        a_lbl = QLabel("Audio:")
-        a_lbl.setStyleSheet(lbl_style)
-        tbl.addWidget(a_lbl)
-        self.audio_combo = _combo("Select audio track")
-        tbl.addWidget(self.audio_combo)
-
-        s_lbl = QLabel("Subs:")
-        s_lbl.setStyleSheet(lbl_style)
-        tbl.addWidget(s_lbl)
-        self.subtitle_combo = _combo("Select subtitle track")
-        tbl.addWidget(self.subtitle_combo)
-
-        q_lbl = QLabel("Quality:")
-        q_lbl.setStyleSheet(lbl_style)
-        tbl.addWidget(q_lbl)
-        self.quality_combo = _combo("Select stream quality", min_w=80)
+        trackbar.setObjectName("tracks")
+        tracks = QHBoxLayout(trackbar)
+        tracks.setContentsMargins(13, 10, 13, 11)
+        tracks.setSpacing(8)
+        self.audio_combo = ruby.TrackCombo()
+        self.subtitle_combo = ruby.TrackCombo()
+        self.quality_combo = ruby.TrackCombo()
         self.quality_combo.addItem("Auto", 0)
-        tbl.addWidget(self.quality_combo)
-
-        self.load_subtitle_button = _icon_btn("SRT", "Load external subtitle file",
-                                               bg="#333", hover="#444", pressed="#222",
-                                               fs=10, pad="3px 8px", mw=36, mh=22)
-        tbl.addWidget(self.load_subtitle_button)
-        tbl.addStretch()
-        rl.addWidget(trackbar)
-
-        # ── Downloads & Recordings Panel ────────────────────
+        for label, combo in (("Audio", self.audio_combo), ("Subs", self.subtitle_combo),
+                             ("Quality", self.quality_combo)):
+            tracks.addWidget(QLabel(label))
+            combo.setToolTip("Select " + label.lower())
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumWidth(78)
+            combo.setMaximumWidth(185)
+            tracks.addWidget(combo, 2)
+        self.load_subtitle_button = ruby.button("Load SRT", "captions", tip="Load external subtitles")
+        tracks.addWidget(self.load_subtitle_button)
+        tracks.addStretch(1)
+        dl.addWidget(trackbar)
         self.downloads_panel = DownloadsPanel()
         rl.addWidget(self.downloads_panel)
-
         body.addWidget(right)
-        body.setSizes([280, 1000])
+        body.setSizes([300, 980])
         body.setStretchFactor(0, 0)
         body.setStretchFactor(1, 1)
 
@@ -701,12 +550,15 @@ class ChooseChannelScreen(QWidget):
         check_availability = self.channel_tabs.currentIndex() in (1, 2)
 
         for name in display_names:
-            prefix = "[F] " if name in fav_names else ""
             badge = self._badge_map.get(name, "")
             unavailable = (check_availability
                            and self.controller.data_loader.get_channel_by_name(name) is None)
             suffix = "  (unavailable)" if unavailable else ""
-            item = QListWidgetItem(f"{prefix}{name}{badge}{suffix}")
+            item = QListWidgetItem(f"{name}{badge}{suffix}")
+            item.setData(ruby.FAVORITE, name in fav_names)
+            item.setData(ruby.BADGE, badge)
+            item.setData(ruby.UNAVAILABLE, unavailable)
+            item.setToolTip(name)
             item.setData(Qt.UserRole, name)
             if unavailable:
                 item.setForeground(QColor("#666"))
@@ -718,7 +570,7 @@ class ChooseChannelScreen(QWidget):
             overflow = QListWidgetItem(
                 f"... and {len(channel_names) - MAX_DISPLAY_CHANNELS} more \u2014 use search to filter"
             )
-            overflow.setFlags(overflow.flags() & ~Qt.ItemIsSelectable)
+            overflow.setFlags(Qt.NoItemFlags)
             overflow.setForeground(QColor("#888"))
             self.channel_list.addItem(overflow)
 
@@ -753,20 +605,22 @@ class ChooseChannelScreen(QWidget):
     # ============================================================
 
     def _update_record_download_button(self):
+        self.record_download_button.setIcon(ruby.icon("rec", "#ff5369"))
         if not self.active_channel or not self.active_channel.stream_url:
             self.record_download_button.setEnabled(False)
-            self.record_download_button.setText("Rec")
+            self.record_download_button.setText("Record")
             return
         self.record_download_button.setEnabled(True)
         if self.download_manager.is_media_file(self.active_channel.stream_url):
-            self.record_download_button.setText("DL")
+            self.record_download_button.setIcon(ruby.icon("dl"))
+            self.record_download_button.setText("Download")
             self.record_download_button.setToolTip("Download this media file")
         else:
             if self.download_manager.get_recording_id_for_channel(self.active_channel.name):
-                self.record_download_button.setText("Stop")
+                self.record_download_button.setText("Stop Rec")
                 self.record_download_button.setToolTip("Stop recording")
             else:
-                self.record_download_button.setText("Rec")
+                self.record_download_button.setText("Record")
                 self.record_download_button.setToolTip("Start recording")
 
     def _on_record_download_clicked(self):
@@ -858,12 +712,15 @@ class ChooseChannelScreen(QWidget):
     def _add_group_items(self, group_names):
         """Add group names to the list with channel counts."""
         self.group_list.clear()
+        self.group_count.setText(str(len(group_names)))
         groups_dict = self.controller.data_loader.groups
         for name in group_names:
             group = groups_dict.get(name)
             count = len(group.channels) if group else 0
             item = QListWidgetItem(f"{name}  ({count:,})")
             item.setData(Qt.UserRole, name)
+            item.setData(ruby.COUNT, f"{count:,}")
+            item.setToolTip(name)
             self.group_list.addItem(item)
 
     def load_groups(self):
@@ -1059,7 +916,7 @@ class ChooseChannelScreen(QWidget):
 
     def _on_retry_started(self, channel_name, attempt, max_attempts):
         self.retry_overlay.resize(self.video_frame.size())
-        self.retry_overlay.move(self.video_frame.pos())
+        self.retry_overlay.move(self.video_frame.mapTo(self, self.video_frame.rect().topLeft()))
         self.retry_overlay.show_retry(attempt, max_attempts)
 
     def _on_retry_exhausted(self, channel_name):
@@ -1106,17 +963,16 @@ class ChooseChannelScreen(QWidget):
         self._add_channel_items(hist_names)
 
     def open_context_menu(self, position):
+        item = self.channel_list.itemAt(position)
+        if not item or not item.data(Qt.UserRole):
+            return
+        self.channel_list.setCurrentItem(item)
         channel_name = self._get_selected_channel_name()
         if not channel_name:
             return
         channel = self.controller.find_channel_by_name(channel_name)
         menu = QMenu()
-        menu.setStyleSheet("""
-            QMenu { background: #222; color: #ddd; border: 1px solid #333; padding: 4px; }
-            QMenu::item { padding: 6px 20px; }
-            QMenu::item:selected { background: #E50914; }
-        """)
-
+        menu.setStyleSheet(ruby.MENU)
         menu.addAction("Add to Favorites", self.add_selected_to_favorites)
         menu.addAction("Remove from Favorites", self.remove_selected_from_favorites)
         menu.addSeparator()
@@ -1134,25 +990,40 @@ class ChooseChannelScreen(QWidget):
 
         menu.exec_(self.channel_list.viewport().mapToGlobal(position))
 
+    def _toggle_favorite(self, name):
+        if name in self._get_favorite_names():
+            self.remove_from_favorites(name)
+        else:
+            self.add_to_favorites(name)
+
+    def _refresh_favorite_marks(self):
+        self._cached_fav_names = None
+        if self.channel_tabs.currentIndex() == 1:
+            self.show_favorites()
+            self.filter_channels(self.channel_search_bar.text())
+            return
+        favorites = self._get_favorite_names()
+        for row in range(self.channel_list.count()):
+            item = self.channel_list.item(row)
+            item.setData(ruby.FAVORITE, item.data(Qt.UserRole) in favorites)
+
     def add_selected_to_favorites(self):
         name = self._get_selected_channel_name()
         if name:
-            self.controller.add_to_favorites(name)
-            self._cached_fav_names = None
+            self.add_to_favorites(name)
 
     def remove_selected_from_favorites(self):
         name = self._get_selected_channel_name()
         if name:
-            self.controller.remove_from_favorites(name)
-            self._cached_fav_names = None
+            self.remove_from_favorites(name)
 
     def add_to_favorites(self, channel_name):
         self.controller.add_to_favorites(channel_name)
-        self._cached_fav_names = None
+        self._refresh_favorite_marks()
 
     def remove_from_favorites(self, channel_name):
         self.controller.remove_from_favorites(channel_name)
-        self._cached_fav_names = None
+        self._refresh_favorite_marks()
 
     @pyqtSlot(dict)
     def on_data_loaded(self, groups):
@@ -1400,7 +1271,7 @@ class ChooseChannelScreen(QWidget):
         self.loading_overlay.resize(self.size())
         if self.retry_overlay.isVisible():
             self.retry_overlay.resize(self.video_frame.size())
-            self.retry_overlay.move(self.video_frame.pos())
+            self.retry_overlay.move(self.video_frame.mapTo(self, self.video_frame.rect().topLeft()))
         if self.toast.isVisible():
             self.toast.reposition()
 

@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
+from src.view import ruby
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QDateTimeEdit, QMessageBox, QGroupBox,
@@ -45,67 +46,14 @@ class ScheduleRecordingDialog(QDialog):
         """Setup the dialog UI."""
         self.setWindowTitle("Schedule Recording")
         self.setMinimumWidth(400)
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #1a1a1a;
-                color: white;
-            }
-            QLabel {
-                color: white;
-            }
-            QGroupBox {
-                color: white;
-                border: 1px solid #444;
-                border-radius: 4px;
-                margin-top: 10px;
-                padding-top: 10px;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }
-            QDateTimeEdit {
-                background-color: #2c2c2c;
-                color: white;
-                border: 1px solid #444;
-                border-radius: 4px;
-                padding: 8px;
-                min-height: 30px;
-            }
-            QDateTimeEdit:focus {
-                border: 1px solid #E50914;
-            }
-            QPushButton {
-                background-color: #E50914;
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 4px;
-                font-weight: bold;
-                min-width: 80px;
-            }
-            QPushButton:hover {
-                background-color: #F6121D;
-            }
-            QPushButton:pressed {
-                background-color: #BF0811;
-            }
-            QPushButton#cancelButton {
-                background-color: #444;
-            }
-            QPushButton#cancelButton:hover {
-                background-color: #555;
-            }
-        """)
-
+        self.setStyleSheet(ruby.STYLE)
         layout = QVBoxLayout(self)
         layout.setSpacing(15)
         layout.setContentsMargins(20, 20, 20, 20)
 
         # Channel info
         channel_label = QLabel(f"Channel: {self._channel.name}")
-        channel_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #E50914;")
+        channel_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #ff6179;")
         layout.addWidget(channel_label)
 
         # Time selection group
@@ -133,7 +81,7 @@ class ScheduleRecordingDialog(QDialog):
 
         # Duration info
         self.duration_label = QLabel()
-        self.duration_label.setStyleSheet("color: #888;")
+        self.duration_label.setStyleSheet("color: #b8b8c6;")
         self._update_duration()
         layout.addWidget(self.duration_label)
 
@@ -152,7 +100,7 @@ class ScheduleRecordingDialog(QDialog):
 
         button_layout.addStretch()
 
-        self.schedule_button = QPushButton("Schedule")
+        self.schedule_button = ruby.button("Schedule", "time", "primary")
         self.schedule_button.clicked.connect(self._on_schedule_clicked)
         button_layout.addWidget(self.schedule_button)
 
@@ -171,10 +119,10 @@ class ScheduleRecordingDialog(QDialog):
                 self.duration_label.setText(f"Duration: {hours}h {minutes}m")
             else:
                 self.duration_label.setText(f"Duration: {minutes} minutes")
-            self.duration_label.setStyleSheet("color: #888;")
+            self.duration_label.setStyleSheet("color: #b8b8c6;")
         else:
             self.duration_label.setText("Invalid: End time must be after start time")
-            self.duration_label.setStyleSheet("color: #E50914;")
+            self.duration_label.setStyleSheet("color: #ff6179;")
 
     def _validate(self) -> bool:
         """

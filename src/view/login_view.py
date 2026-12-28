@@ -1,13 +1,14 @@
 import logging
 import sys
+from src.view import ruby
 from PyQt5.QtWidgets import (
-    QWidget, QLabel, QListWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QCheckBox, QApplication, QScrollArea, QListWidgetItem,
-    QFrame, QGraphicsDropShadowEffect, QMessageBox, QDialog, QLineEdit, QSizePolicy,
+    QWidget, QLabel, QVBoxLayout, QHBoxLayout,
+    QApplication,
+    QFrame, QGraphicsDropShadowEffect, QMessageBox, QDialog, QLineEdit,
     QMenu
 )
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QFont, QIcon
+from PyQt5.QtGui import QPainter, QColor, QIcon
 
 from src.controller.controller import Controller
 from src.utils.resource_path import resource_path
@@ -22,7 +23,6 @@ WINDOW_ICON_PATH = resource_path("Assets/iptv-logo2.ico")
 class CreateProfileDialog(QDialog):
     """
     Dialog to create or edit a profile by entering a name and URL.
-    Enhanced with modern styling inspired by Netflix and Facebook.
 
     Pass ``name``/``url`` to pre-fill the fields (used when editing), and
     ``title``/``submit_text`` to relabel the dialog for the edit case.
@@ -37,114 +37,37 @@ class CreateProfileDialog(QDialog):
         self._submit_text = submit_text
         self.setWindowTitle(title)
         self.setWindowIcon(QIcon(WINDOW_ICON_PATH))
-        self.setFixedSize(500, 300)
+        self.setMinimumSize(460, 300)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.init_ui()
 
     def init_ui(self):
-        # Main layout
-        main_layout = QVBoxLayout()
-        main_layout.setAlignment(Qt.AlignCenter)
-        main_layout.setSpacing(25)
-        main_layout.setContentsMargins(40, 20, 40, 20)
-
-        # Header Label
-        header_label = QLabel(self._title)
-        header_label.setFont(QFont("Segoe UI", 16, QFont.Bold))
-        header_label.setStyleSheet("color: #e50914;")
-        header_label.setAlignment(Qt.AlignCenter)
-        main_layout.addWidget(header_label)
-
-        # Profile Name Input
-        self.name_input = QLineEdit()
-        self.name_input.setText(self._initial_name)
+        self.setStyleSheet(ruby.STYLE)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        title = QLabel(self._title)
+        title.setStyleSheet("font-size:23px;font-weight:600")
+        layout.addWidget(title)
+        self.name_input = QLineEdit(self._initial_name)
         self.name_input.setPlaceholderText("Enter Profile Name")
-        self.name_input.setFont(QFont("Segoe UI", 12))
-        self.name_input.setStyleSheet("""
-            QLineEdit {
-                padding: 10px;
-                border: 2px solid #444;
-                border-radius: 6px;
-                background-color: #2c2c2c;
-                color: white;
-            }
-            QLineEdit:focus {
-                border: 2px solid #e50914;
-            }
-        """)
-        main_layout.addWidget(self.name_input)
-
-        # Profile URL Input
-        self.url_input = QLineEdit()
-        self.url_input.setText(self._initial_url)
+        self.url_input = QLineEdit(self._initial_url)
         self.url_input.setPlaceholderText("Enter Profile URL")
-        self.url_input.setFont(QFont("Segoe UI", 12))
-        self.url_input.setStyleSheet("""
-            QLineEdit {
-                padding: 10px;
-                border: 2px solid #444;
-                border-radius: 6px;
-                background-color: #2c2c2c;
-                color: white;
-            }
-            QLineEdit:focus {
-                border: 2px solid #1877f2;
-            }
-        """)
-        main_layout.addWidget(self.url_input)
-
-        # Buttons Layout
-        buttons_layout = QHBoxLayout()
-        buttons_layout.setSpacing(20)
-
-        # Create / Save Button
-        self.create_button = QPushButton(self._submit_text)
-        self.create_button.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.create_button.setCursor(Qt.PointingHandCursor)
-        self.create_button.setStyleSheet("""
-            QPushButton {
-                background-color: #e50914;
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #f40612;
-            }
-            QPushButton:pressed {
-                background-color: #bf0c0c;
-            }
-        """)
-        self.create_button.clicked.connect(self.accept)
-        buttons_layout.addWidget(self.create_button)
-
-        # Cancel Button
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.cancel_button.setCursor(Qt.PointingHandCursor)
-        self.cancel_button.setStyleSheet("""
-            QPushButton {
-                background-color: #1877f2;
-                color: white;
-                border: none;
-                padding: 10px 20px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #145dbf;
-            }
-            QPushButton:pressed {
-                background-color: #0d4ea2;
-            }
-        """)
+        for text, field in (("Profile name", self.name_input), ("Playlist URL", self.url_input)):
+            label = QLabel(text)
+            label.setBuddy(field)
+            layout.addWidget(label)
+            layout.addWidget(field)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.cancel_button = ruby.button("Cancel")
         self.cancel_button.clicked.connect(self.reject)
-        buttons_layout.addWidget(self.cancel_button)
-
-        main_layout.addLayout(buttons_layout)
-
-        self.setLayout(main_layout)
-        self.setStyleSheet("background-color: #141414;")
+        self.create_button = ruby.button(self._submit_text, tone="primary")
+        self.create_button.clicked.connect(self.accept)
+        self.create_button.setDefault(True)
+        actions.addWidget(self.cancel_button)
+        actions.addWidget(self.create_button)
+        layout.addLayout(actions)
 
     def get_inputs(self):
         """
@@ -189,216 +112,60 @@ class LoginScreen(QWidget):
         self.connect_signals()
 
     def init_ui(self):
-        # Window Setup
-        self.setWindowTitle("Profile Selection")
+        self.setWindowTitle("IPTV Saba · Profile Selection")
         self.setWindowIcon(QIcon(WINDOW_ICON_PATH))
-        # Use a vertical gradient for the background.
-        self.setStyleSheet("""
-            QWidget {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                            stop:0 #141414, stop:1 #000000);
-                color: white;
-                font-family: 'Segoe UI', Arial, sans-serif;
-            }
-        """)
-
-        # Main Layout (centers our login card)
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-        main_layout.addStretch()
-
-        # Create a central "card" for the login elements.
+        self.setStyleSheet(ruby.STYLE)
+        self.resize(1080, 720)
+        self._background = None
+        self.auto_login = False
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 18, 24, 18)
         card = QFrame()
-        card.setStyleSheet("""
-            QFrame {
-                background-color: rgba(20, 20, 20, 0.95);
-                border-radius: 15px;
-            }
-        """)
-        card.setMinimumSize(500, 600)
-
-        # Add a drop shadow effect to the card for depth.
-        shadow = QGraphicsDropShadowEffect()
-        shadow.setBlurRadius(25)
-        shadow.setXOffset(0)
-        shadow.setYOffset(0)
-        shadow.setColor(Qt.black)
+        card.setObjectName("card")
+        card.setFixedWidth(500)
+        card.setMaximumHeight(568)
+        outer.addWidget(card, 0, Qt.AlignHCenter)
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(70)
+        shadow.setOffset(0, 18)
+        shadow.setColor(QColor(0, 0, 0, 135))
         card.setGraphicsEffect(shadow)
-
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(40, 40, 40, 40)
-        card_layout.setSpacing(20)
-        self.auto_login = False  # Boolean value to track checkbox state
-        # Header
-        header = QLabel("Select Your Profile")
-        header.setFont(QFont("Calibri", 28, QFont.Bold))
-        header.setStyleSheet("color: #E50914; letter-spacing: 1px;")
-        header.setAlignment(Qt.AlignCenter)
-        card_layout.addWidget(header)
-
-        # Scrollable Profiles List
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setStyleSheet("""
-            QScrollArea {
-                background-color: transparent;
-                border: none;
-            }
-            QScrollBar:vertical {
-                background-color: rgba(50, 50, 50, 0.5);
-                width: 10px;
-            }
-            QScrollBar::handle:vertical {
-                background-color: #E50914;
-                min-height: 20px;
-                border-radius: 6px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-        """)
-
-        self.profiles_list = QListWidget()
-        self.profiles_list.setStyleSheet("""
-            QListWidget {
-                background-color: transparent;
-                border: none;
-            }
-            QListWidget::item {
-                background-color: rgba(50, 50, 50, 0.7);
-                border-radius: 10px;
-                padding: 15px;
-                margin-bottom: 10px;
-                color: white;
-            }
-            QListWidget::item:selected {
-                background-color: #E50914;
-            }
-            QListWidget::item:selected:hover {
-                background-color: #f6121d;
-            }
-            QListWidget::item:hover {
-                background-color: rgba(100, 100, 100, 0.5);
-            }
-        """)
-        self.profiles_list.setFont(QFont("Segoe UI", 12))
-        self.profiles_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(34, 30, 34, 32)
+        layout.setSpacing(20)
+        layout.addWidget(ruby.brand(38))
+        title = QLabel("Select Your Profile")
+        title.setObjectName("title")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+        self.profiles_list = ruby.RubyList("profile")
         self.profiles_list.setToolTip("Double-click to log in. Right-click to edit or delete.")
-        scroll_area.setWidget(self.profiles_list)
-        card_layout.addWidget(scroll_area)
-
-        # Auto-Login Checkbox
-        self.auto_login_checkbox = QCheckBox("Remember this profile")
-        self.auto_login_checkbox.setStyleSheet("""
-            QCheckBox {
-                color: white;
-                font-size: 14px;
-                background-color:transparent
-                
-            }
-            QCheckBox::indicator {
-                width: 20px;
-                height: 20px;
-                border: 2px solid #E50914;
-                border-radius: 4px;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #f72a35;
-            }
-        """)
-        card_layout.addWidget(self.auto_login_checkbox)
+        layout.addWidget(self.profiles_list, 1)
+        self.empty_label = QLabel("Create a profile to get started.")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setObjectName("muted")
+        layout.addWidget(self.empty_label, 1)
+        self.auto_login_checkbox = ruby.RememberBox("Remember this profile")
         self.auto_login_checkbox.stateChanged.connect(self.update_auto_login)
-        # Buttons Layout
-        buttons_layout = QHBoxLayout()
-        buttons_layout.setSpacing(15)
+        layout.addWidget(self.auto_login_checkbox)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.login_button = ruby.button("Login", "play", "primary")
+        self.easy_mode_button = ruby.button("Easy Mode", "easy", "rose")
+        self.create_profile_button = ruby.button("Create Profile", "plus")
+        for btn, weight in ((self.login_button, 10), (self.easy_mode_button, 11),
+                            (self.create_profile_button, 13)):
+            btn.setMinimumHeight(46)
+            actions.addWidget(btn, weight)
+        layout.addLayout(actions)
 
-        # Login Button
-        self.login_button = QPushButton("Login")
-        self.login_button.setToolTip("Log in with the selected profile")
-        self.login_button.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.login_button.setCursor(Qt.PointingHandCursor)
-        self.login_button.setStyleSheet("""
-            QPushButton {
-                background-color: #e50914;
-                color: white;
-                border: none;
-                padding: 10px 15px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #ff0909;
-            }
-            QPushButton:pressed {
-                background-color: #bf0c0c;
-            }
-            QPushButton:focus {
-                outline: none;
-                border: 2px solid #ffffff;
-            }
-        """)
-        self.login_button.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Minimum)
-        buttons_layout.addWidget(self.login_button)
-
-        # Easy Mode Button
-        self.easy_mode_button = QPushButton("Easy Mode")
-        self.easy_mode_button.setToolTip("Launch simplified Easy Mode for favorites")
-        self.easy_mode_button.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.easy_mode_button.setCursor(Qt.PointingHandCursor)
-        self.easy_mode_button.setStyleSheet("""
-            QPushButton {
-                background-color: #ff5733;
-                color: white;
-                border: none;
-                padding: 10px 15px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #ff3a11;
-            }
-            QPushButton:pressed {
-                background-color: #bf0c0c;
-            }
-            QPushButton:focus {
-                outline: none;
-                border: 2px solid #ffffff;
-            }
-        """)
-        self.easy_mode_button.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Minimum)
-        buttons_layout.addWidget(self.easy_mode_button)
-
-        # Create Profile Button
-        self.create_profile_button = QPushButton("Create Profile")
-        self.create_profile_button.setToolTip("Create a new profile with an M3U playlist URL")
-        self.create_profile_button.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.create_profile_button.setCursor(Qt.PointingHandCursor)
-        self.create_profile_button.setStyleSheet("""
-           QPushButton {
-                background-color: #1877f2;
-                color: white;
-                border: none;
-                padding: 10px 15px;
-                border-radius: 6px;
-            }
-            QPushButton:hover {
-                background-color: #145dbf;
-            }
-            QPushButton:pressed {
-                background-color: #0d4ea2;
-            }
-            QPushButton:focus {
-                outline: none;
-                border: 2px solid #ffffff;
-            }
-        """)
-        self.create_profile_button.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Minimum)
-        buttons_layout.addWidget(self.create_profile_button)
-
-        card_layout.addLayout(buttons_layout)
-
-        main_layout.addWidget(card, alignment=Qt.AlignCenter)
-        main_layout.addStretch()
-        self.setLayout(main_layout)
+    def paintEvent(self, event):
+        key = (self.size(), self.devicePixelRatioF())
+        if self._background is None or self._background[0] != key:
+            self._background = key, ruby.backdrop(*key)
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._background[1])
+        painter.end()
 
     def connect_signals(self):
         # Connect buttons to their respective slots
@@ -420,9 +187,20 @@ class LoginScreen(QWidget):
         """
         Loads profiles from the Controller and populates the profiles list.
         """
+        current = self.profiles_list.currentItem()
+        previous = current.text() if current else None
         self.profiles_list.clear()
         profiles = self.controller.list_profiles()
         self.profiles_list.addItems(profiles)
+        self.empty_label.setVisible(not profiles)
+        self.profiles_list.setVisible(bool(profiles))
+        self.login_button.setEnabled(bool(profiles))
+        self.easy_mode_button.setEnabled(bool(profiles))
+        if profiles:
+            self.profiles_list.setCurrentRow(profiles.index(previous) if previous in profiles else 0)
+            self.login_button.setFocus()
+        else:
+            self.create_profile_button.setFocus()
 
     def handle_login(self):
         """
@@ -499,8 +277,8 @@ class LoginScreen(QWidget):
             return
         name = item.text()
         menu = QMenu(self)
-        edit_action = menu.addAction("Edit Profile")
-        delete_action = menu.addAction("Delete Profile")
+        edit_action = menu.addAction(ruby.icon("edit"), "Edit Profile")
+        delete_action = menu.addAction(ruby.icon("remove", "#ff7f94"), "Delete Profile")
         chosen = menu.exec_(self.profiles_list.viewport().mapToGlobal(pos))
         if chosen == edit_action:
             self._edit_profile(name)

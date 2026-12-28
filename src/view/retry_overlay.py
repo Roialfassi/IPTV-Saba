@@ -5,6 +5,7 @@ Shows a semi-transparent overlay with retry status and cancel option
 when the player is attempting to reconnect to a failed stream.
 """
 import logging
+from src.view import ruby
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGraphicsOpacityEffect, QProgressBar
@@ -48,7 +49,7 @@ class RetryOverlay(QWidget):
             QWidget {
                 background-color: rgba(20, 20, 20, 0.9);
                 border-radius: 10px;
-                border: 2px solid #E50914;
+                border: 2px solid #ff5266;
             }
         """)
         container.setFixedSize(300, 180)
@@ -91,7 +92,7 @@ class RetryOverlay(QWidget):
                 border-radius: 3px;
             }
             QProgressBar::chunk {
-                background-color: #E50914;
+                background-color: #ff5266;
                 border-radius: 3px;
             }
         """)
@@ -100,22 +101,7 @@ class RetryOverlay(QWidget):
         # Cancel button
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setFixedWidth(100)
-        self.cancel_button.setStyleSheet("""
-            QPushButton {
-                background-color: #444;
-                color: white;
-                border: none;
-                padding: 8px 16px;
-                border-radius: 4px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #E50914;
-            }
-            QPushButton:pressed {
-                background-color: #BF0811;
-            }
-        """)
+        self.cancel_button.setStyleSheet(ruby.BUTTONS)
         container_layout.addWidget(self.cancel_button, alignment=Qt.AlignCenter)
 
         main_layout.addWidget(container)
